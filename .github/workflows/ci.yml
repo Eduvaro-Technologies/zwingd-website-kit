@@ -1,10 +1,11 @@
 name: CI
 
+# Runs by hand only (operator, 2 Dec 2026): the reviewers' Anvil gate is the test, so GitHub
+# runners don't run it again on pull requests or pushes. Eduvaro-Technologies/zwingd-infra#349
+# release.yml is separate and unchanged: a v*.*.* tag still publishes, after its own checks.
+
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 jobs:
   test:

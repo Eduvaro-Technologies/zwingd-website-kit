@@ -53,6 +53,8 @@ export interface FormBotCheckWidget {
 export interface FormBotCheckBinding {
   check: PublicFormBotCheck;
   onToken(token: string | null): void;
+  /** The widget cannot run (the script was blocked or failed, or the widget errored). */
+  onFailed(): void;
   widget: MutableRefObject<FormBotCheckWidget | null>;
 }
 
@@ -83,7 +85,11 @@ export interface ZwingdForm {
   result: FormSubmitResult | null;
   /** The visitor's sentence for the last submit when it failed, else null. */
   error: string | null;
-  /** True while the form asks for the widget and the widget has given no token yet. */
+  /**
+   * True while the form asks for the widget, the widget is working and has given
+   * no token yet. False once the widget has failed (blocked script, widget
+   * error): the submit then goes without a token and the workspace decides.
+   */
   awaitingBotCheck: boolean;
   /** Submit the answers. One at a time; never retried. */
   submit(data: Record<string, unknown>, extras?: { website?: string; sessionId?: string }): Promise<FormSubmitResult>;
@@ -122,15 +128,20 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<FormSubmitResult | null>(null);
   const [hasToken, setHasToken] = useState(false);
+  const [botFailed, setBotFailed] = useState(false);
   const token = useRef<string | null>(null);
   const widget = useRef<FormBotCheckWidget | null>(null);
   const inFlight = useRef<Promise<FormSubmitResult> | null>(null);
   const latest = useRef(options);
   latest.current = options;
 
+  // Keyed on the given form's id, not its object: a caller passing a new object
+  // each render must not loop.
+  const givenId = options.form?.id ?? null;
   useEffect(() => {
-    if (options.form) {
-      setForm(options.form);
+    const given = latest.current.form;
+    if (given) {
+      setForm(given);
       setRead("ok");
       return;
     }
@@ -144,51 +155,64 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
     return () => {
       live = false;
     };
-  }, [client, slug, options.form]);
+  }, [client, slug, givenId]);
 
   const onToken = useCallback((value: string | null) => {
     token.current = value;
     setHasToken(value !== null);
+    if (value !== null) setBotFailed(false);
+  }, []);
+
+  const onFailed = useCallback(() => {
+    token.current = null;
+    setHasToken(false);
+    setBotFailed(true);
   }, []);
 
   const submit = useCallback(
     (data: Record<string, unknown>, extras: { website?: string; sessionId?: string } = {}): Promise<FormSubmitResult> => {
       if (inFlight.current) return inFlight.current;
-      const run = (async () => {
+      const run = (async (): Promise<FormSubmitResult> => {
         setSubmitting(true);
         const sent = token.current;
-        const place = latest.current.place ?? {};
-        const meta = formAttributionMeta({
-          cookies: formAttributionCookies(pageCookies()),
-          pageUrl: typeof location === "undefined" ? null : location.href,
-          place: { ...place, timezone: place.timezone ?? browserTimezone() },
-        });
-        const answer = await client.submit(slug, { data, meta, botToken: sent, ...extras });
-        // A token is single-use: after any submit that sent one, and after a
-        // bot-check refusal, the widget solves again before the next submit.
-        if (sent || answer.status === "bot-check-failed") {
-          token.current = null;
-          setHasToken(false);
-          widget.current?.reset();
+        let answer: FormSubmitResult = { status: "unavailable" };
+        try {
+          const place = latest.current.place ?? {};
+          const meta = formAttributionMeta({
+            cookies: formAttributionCookies(pageCookies()),
+            pageUrl: typeof location === "undefined" ? null : location.href,
+            place: { ...place, timezone: place.timezone ?? browserTimezone() },
+          });
+          answer = await client.submit(slug, { data, meta, botToken: sent, ...extras });
+        } catch {
+          // The client answers every failure as a result; this is a last guard so
+          // the button never stays busy.
+          answer = { status: "unavailable" };
+        } finally {
+          // A token is single-use: after any submit that sent one, and after a
+          // bot-check refusal, the widget solves again before the next submit.
+          if (sent || answer.status === "bot-check-failed") {
+            token.current = null;
+            setHasToken(false);
+            widget.current?.reset();
+          }
+          setResult(answer);
+          setSubmitting(false);
+          inFlight.current = null;
         }
-        setResult(answer);
-        setSubmitting(false);
         return answer;
       })();
       inFlight.current = run;
-      void run.finally(() => {
-        inFlight.current = null;
-      });
       return run;
     },
     [client, slug]
   );
 
   const check = form?.botCheck ?? null;
-  const botCheck = useMemo<FormBotCheckBinding | null>(() => (check ? { check, onToken, widget } : null), [check, onToken]);
+  const botCheck = useMemo<FormBotCheckBinding | null>(() => (check ? { check, onToken, onFailed, widget } : null), [check, onToken, onFailed]);
   const error = result ? formSubmitMessage(result, options.copy) : null;
 
-  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken, submit, botCheck };
+  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken && !botFailed, submit, botCheck };
 }
 
 let turnstileLoading: Promise<TurnstileApi | null> | null = null;
@@ -244,6 +268,7 @@ export function FormBotCheck({ form, check, className, theme = "auto", scriptSrc
   const siteKey = shown?.siteKey;
   const action = shown?.action;
   const onToken = binding?.onToken;
+  const onFailed = binding?.onFailed;
   const widget = binding?.widget;
 
   useEffect(() => {
@@ -252,7 +277,12 @@ export function FormBotCheck({ form, check, className, theme = "auto", scriptSrc
     let api: TurnstileApi | null = null;
     let id: string | null = null;
     void loadTurnstile(scriptSrc).then((loaded) => {
-      if (!live || !loaded || !container.current) return;
+      if (!live) return;
+      if (!loaded) {
+        onFailed?.();
+        return;
+      }
+      if (!container.current) return;
       api = loaded;
       // With the hook, the token reaches it through the callback and no hidden
       // input is added (it would be posted as an unknown answer). Without it,
@@ -262,7 +292,11 @@ export function FormBotCheck({ form, check, className, theme = "auto", scriptSrc
             "response-field": false,
             callback: (value: unknown) => onToken(typeof value === "string" && value !== "" ? value : null),
             "expired-callback": () => onToken(null),
-            "error-callback": () => onToken(null),
+            "error-callback": () => {
+              onFailed?.();
+              // Turnstile retries on its own; handled here so it does not throw.
+              return true;
+            },
           }
         : { "response-field": true };
       id = loaded.render(container.current, { sitekey: siteKey, action, theme, ...hooked }) ?? null;
@@ -281,7 +315,7 @@ export function FormBotCheck({ form, check, className, theme = "auto", scriptSrc
       onToken?.(null);
       if (api && id !== null) api.remove(id);
     };
-  }, [siteKey, action, onToken, widget, theme, scriptSrc]);
+  }, [siteKey, action, onToken, onFailed, widget, theme, scriptSrc]);
 
   if (!shown) return null;
   return <div ref={container} className={className} />;

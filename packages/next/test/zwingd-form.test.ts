@@ -40,7 +40,7 @@ const refusal = (status: number, reason: string) => ({ status, body: { error: { 
 
 type Reply = { status: number; body: unknown };
 
-function fakeCms(read: Reply, submits: Reply[]) {
+function fakeCms(read: Reply, submits: (Reply | "network")[], submitDelayMs = 0) {
   const sent: { url: string; headers: Record<string, string>; body: Record<string, unknown> | null }[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const headers: Record<string, string> = {};
@@ -48,6 +48,8 @@ function fakeCms(read: Reply, submits: Reply[]) {
     const url = String(input);
     sent.push({ url, headers, body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null });
     const reply = url.endsWith("/submit") ? submits[sent.filter((s) => s.url.endsWith("/submit")).length - 1]! : read;
+    if (url.endsWith("/submit") && submitDelayMs) await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
+    if (reply === "network") throw new TypeError("fetch failed");
     return new Response(JSON.stringify(reply.body), { status: reply.status, headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
   return { sent, fetch: fetchImpl, submits: () => sent.filter((s) => s.url.endsWith("/submit")) };
@@ -68,7 +70,8 @@ function stubTurnstile() {
   };
   (window as unknown as { turnstile?: unknown }).turnstile = api;
   const solve = (token: string) => (rendered[rendered.length - 1]!.callback as (t: string) => void)(token);
-  return { rendered, resets, removed, solve };
+  const fire = (name: "expired-callback" | "error-callback") => (rendered[rendered.length - 1]![name] as () => unknown)();
+  return { rendered, resets, removed, solve, fire };
 }
 
 async function mount(cms: ReturnType<typeof fakeCms>, extra: { siteKey?: string; withCapture?: boolean } = {}) {
@@ -230,4 +233,49 @@ test("FormBotCheck with only `check` (a form posted to a Server Action): Turnsti
   assert.deepEqual(ts.removed, ["w1"]);
   await act(async () => root.unmount());
   container.remove();
+});
+
+test("a second submit while one is in flight sends no second POST (answers are never stored twice)", async () => {
+  stubTurnstile();
+  const cms = fakeCms({ status: 200, body: FORM }, [OK, OK], 30);
+  const { act, handle, unmount } = await mount(cms);
+  let a: unknown;
+  let b: unknown;
+  await act(async () => {
+    const first = handle.current!.submit({ email: "a@example.org" });
+    const second = handle.current!.submit({ email: "a@example.org" });
+    [a, b] = await Promise.all([first, second]);
+  });
+  assert.equal(cms.submits().length, 1);
+  assert.deepEqual(a, b);
+  await unmount();
+});
+
+test("an expired token is dropped (no stale x-bot-token); a widget error stops awaiting, so the form is never stuck", async () => {
+  const ts = stubTurnstile();
+  const cms = fakeCms({ status: 200, body: { ...FORM, botCheck: BOT_CHECK } }, [OK]);
+  const { act, handle, unmount } = await mount(cms);
+  await act(async () => ts.solve("tok-old"));
+  await act(async () => void ts.fire("expired-callback"));
+  assert.equal(handle.current!.awaitingBotCheck, true);
+  await act(async () => void ts.fire("error-callback"));
+  assert.equal(handle.current!.awaitingBotCheck, false, "the widget failed: the submit goes without a token and the workspace decides");
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org" });
+  });
+  assert.equal(cms.submits()[0]!.headers["x-bot-token"], undefined);
+  await unmount();
+});
+
+test("after a failed submit the form is not busy: submitting is false and the message is shown", async () => {
+  stubTurnstile();
+  const cms = fakeCms({ status: 200, body: FORM }, ["network"]);
+  const { act, container, handle, unmount } = await mount(cms);
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org" });
+  });
+  assert.equal(handle.current!.submitting, false);
+  assert.deepEqual(handle.current!.result, { status: "unavailable" });
+  assert.equal(container.querySelector('[role="alert"]')!.textContent, "We couldn't send the form. Please try again.");
+  await unmount();
 });

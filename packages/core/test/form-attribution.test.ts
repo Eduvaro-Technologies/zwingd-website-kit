@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   captureFormAttribution,
   FORM_CLICK_IDS,
+  FORM_COOKIE_VALUE_MAX,
   FORM_FIRST_TOUCH_COOKIE,
   FORM_VISIT_COOKIE,
   formAttributionCookies,
@@ -186,4 +187,30 @@ test("no document, or cookies that throw: the capture writes nothing and never t
     },
   };
   assert.doesNotThrow(() => captureFormAttribution({ document: throwing, href: `${SITE}/` }));
+});
+
+test("a crafted link never plants a cookie the browser would drop: each value is cut, addresses go first, the first visit stays readable", () => {
+  const huge = '"'.repeat(500); // 500 characters that each encode to 3 bytes, twice over
+  const query = ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id", "utm_keyword", ...FORM_CLICK_IDS]
+    .map((k) => `${k}=${encodeURIComponent(huge)}`)
+    .join("&");
+  const j = jar();
+  captureFormAttribution({ document: j, href: `${SITE}/${"p".repeat(1500)}?${query}`, referrer: `https://r.example.net/${"q".repeat(1500)}`, now: NOW });
+  for (const name of [FORM_FIRST_TOUCH_COOKIE, FORM_VISIT_COOKIE]) {
+    const raw = j.values.get(name)!;
+    assert.ok(raw.length <= FORM_COOKIE_VALUE_MAX, `${name} is ${raw.length} bytes`);
+  }
+  const first = firstOf(j);
+  assert.equal(first.first_seen_at, "2026-12-13T10:00:00.000Z", "the first visit's time is always kept");
+  // Readable, so a later page load does not write a new first visit.
+  const writes = j.writes.length;
+  captureFormAttribution({ document: j, href: `${SITE}/?utm_source=later`, now: NOW + 1000 });
+  assert.equal(j.writes.filter((w) => w.startsWith(`${FORM_FIRST_TOUCH_COOKIE}=`)).length, 1, "still written once");
+  assert.ok(j.writes.length > writes, "the visit moved on");
+  // Ordinary values are kept whole.
+  const k = jar();
+  captureFormAttribution({ document: k, href: `${SITE}/pmp?utm_source=google&utm_campaign=50%25off&gclid=${"g".repeat(100)}`, now: NOW });
+  assert.equal(visitOf(k).utm_campaign, "50%off");
+  assert.equal(visitOf(k).gclid, "g".repeat(100));
+  assert.equal(visitOf(k).landingPageUrl, `${SITE}/pmp`);
 });

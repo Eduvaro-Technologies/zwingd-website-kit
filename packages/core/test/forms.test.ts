@@ -206,3 +206,14 @@ test("the visitor's message: the bot-check refusals say cms-backend#336's senten
   assert.equal(formSubmitMessage({ status: "refused", message: "Field 'email' is required" }), FORM_COPY.refused, "never the API's developer sentence");
   assert.equal(formSubmitMessage({ status: "bot-check-failed" }, { botCheckFailed: "Bitte erneut versuchen." }), "Bitte erneut versuchen.");
 });
+
+test("answers that cannot be sent (a BigInt, a cycle) are unavailable, never a throw; nothing is sent", async () => {
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  for (const data of [{ n: 1n }, cyclic]) {
+    const cms = fakeCms([OK]);
+    const result = await createFormsClient({ apiUrl: CMS, realm: REALM, fetch: cms.fetch }).submit("enquiry", { data });
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(cms.sent.length, 0);
+  }
+});

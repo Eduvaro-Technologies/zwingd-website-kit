@@ -362,7 +362,8 @@ export function Enquiry({ form, country }: { form: PublicForm | null; country: s
 ```
 
 - **Bot check.** When your workspace's bot protection is on, the form read carries `botCheck: { provider: "turnstile", siteKey, action }`. `<FormBotCheck form={zf} />` then draws Cloudflare's Turnstile widget with that site key and action; otherwise it draws nothing. Your Content-Security-Policy must allow `https://challenges.cloudflare.com` in `script-src` and `frame-src`. If the script cannot load, the submit goes without a token and the workspace's setting decides: **observe** (the default) stores it, **enforce** refuses it.
-- **Tokens are single-use.** The widget is reset after every submit that sent a token, and after a bot-check refusal. `zf.awaitingBotCheck` is true while the form asks for the widget and it has no token yet; you may disable the button on it.
+- **Tokens are single-use.** The widget is reset after every submit that sent a token, and after a bot-check refusal. `zf.awaitingBotCheck` is true while the form asks for the widget and it has no token yet; you may disable the button on it. It turns false if the widget cannot run (a blocked script, a widget error), so the form is never stuck.
+- **Needs cms-backend#340 and #342 deployed first.** A browser submit sends `x-form-channel` (and `x-form-site-key` / `x-bot-token` when it has them); until the Forms API allows these headers in CORS, the browser's preflight stops the submit and the result is `unavailable`. Server-side submits have no preflight.
 - **Results** (`zf.result.status`) and the visitor's sentence (`zf.error`):
 
 | `status` | What happened | `zf.error` (default; pass `copy` for your own) |
@@ -394,7 +395,7 @@ Mount `<FormAttributionCapture />` once, in your root layout, to keep the visit 
 | `zw_form_first` | The first visit's campaign tags and `first_seen_at`. Written once, when there is none, and **never overwritten**: a later campaign is a later touch | 90 days |
 | `zw_form_visit` | This visit's campaign tags and click ids, its landing page and its external referrers (no query) | The browser session |
 
-They hold campaign tags, click ids, a time and page addresses only, never personal data. If your site asks for consent before marketing cookies, render it only after consent (`<FormAttributionCapture enabled={consented} />`). Without it, a submit still sends the page's own tags, click ids, address and time zone.
+They hold campaign tags, click ids, a time and page addresses (without their query) only, never answers or contact details, and each is kept under 1,500 bytes (values are shortened, and addresses dropped first, rather than risk a cookie the browser would refuse). If your page paths themselves carry personal data (for example `/unsubscribe/<email>`), don't mount the capture on those pages. If your site asks for consent before marketing cookies, render it only after consent (`<FormAttributionCapture enabled={consented} />`). Without it, a submit still sends the page's own tags, click ids, address and time zone.
 
 ### On the server: Server Actions and route handlers
 

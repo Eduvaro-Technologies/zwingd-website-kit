@@ -284,13 +284,16 @@ export function createFormsClient(options: FormsClientOptions): FormsClient {
   const readMs = options.readTimeoutMs ?? FORM_READ_TIMEOUT_MS;
   const submitMs = options.submitTimeoutMs ?? FORM_SUBMIT_TIMEOUT_MS;
 
-  async function call(path: string, init: RequestInit, timeoutMs: number): Promise<{ status: number; body: unknown } | null> {
+  async function call(path: string, init: RequestInit & { json?: unknown }, timeoutMs: number): Promise<{ status: number; body: unknown } | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      // Inside the try: answers that cannot be sent (a BigInt, a cycle) are `unavailable`, never a throw.
+      const { json, ...rest } = init;
+      const request: RequestInit = json === undefined ? rest : { ...rest, body: JSON.stringify(json) };
       // `path` is a checked slug (SLUG: no `/`, `?`, `#` or `%`), plus `/submit`.
       const res = await fetchImpl(`${apiUrl}${FORMS_PATH}/${path}`, {
-        ...init,
+        ...request,
         cache: "no-store",
         signal: controller.signal,
       });
@@ -335,7 +338,7 @@ export function createFormsClient(options: FormsClientOptions): FormsClient {
       if (typeof submission.website === "string") body.website = submission.website;
       if (typeof submission.sessionId === "string" && submission.sessionId !== "") body.sessionId = submission.sessionId;
 
-      const res = await call(`${slug}/submit`, { method: "POST", headers, body: JSON.stringify(body) }, submitMs);
+      const res = await call(`${slug}/submit`, { method: "POST", headers, json: body }, submitMs);
       if (!res) return { status: "unavailable" };
       const reason = reasonOf(res.body);
       if (res.status === 200 || res.status === 201) {

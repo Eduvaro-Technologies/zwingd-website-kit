@@ -20,10 +20,11 @@
  *     page and external referrers. A session cookie (it ends with the browser).
  * Both are cookies, not local storage, so a server action reads them too.
  *
- * ⛔ No personal data is stored or sent from here: only campaign tags, click
- * ids, the first-seen time and page addresses WITHOUT their query or fragment
- * (a query can hold an email or a token). The cookies are visitor-controlled,
- * so every read is checked against the known keys and capped.
+ * ⛔ No answers or contact details are stored or sent from here: only campaign
+ * tags, click ids, the first-seen time and page addresses WITHOUT their query
+ * or fragment (a query can hold an email or a token). The cookies are
+ * visitor-controlled, so every read is checked against the known keys and
+ * capped, and every write is kept small (`FORM_COOKIE_VALUE_MAX`).
  */
 import { parseCookieHeader } from "./cookies.ts";
 
@@ -275,10 +276,45 @@ function externalReferrer(referrer: string | undefined, href: string): string | 
   }
 }
 
-function writeCookie(jar: CookieJar, name: string, value: Record<string, unknown>, href: string, maxAgeS: number | null): void {
+/** Each value kept in a cookie (lower than `meta`'s limits: a cookie travels on every request). */
+const COOKIE_TAG_MAX = 150;
+const COOKIE_ADDRESS_MAX = 512;
+/** The most one cookie's encoded value may take; a browser silently drops a cookie over ~4 KB. */
+export const FORM_COOKIE_VALUE_MAX = 1500;
+const ADDRESS_KEYS = new Set(["landingPageUrl", "initialReferrer", "lastReferrer"]);
+
+/**
+ * The cookie value for `record`, within FORM_COOKIE_VALUE_MAX encoded: each
+ * value capped, then the addresses dropped, then the longest values, until it
+ * fits. A crafted link can never plant a cookie the browser would drop (which
+ * would let a later visit become "first") or one that bloats every request.
+ */
+function cookieValue(record: Record<string, string>): string {
+  const kept: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record)) kept[key] = value.slice(0, ADDRESS_KEYS.has(key) ? COOKIE_ADDRESS_MAX : COOKIE_TAG_MAX);
+  const encode = () => encodeURIComponent(JSON.stringify(kept));
+  let encoded = encode();
+  for (const key of Object.keys(kept).filter((k) => ADDRESS_KEYS.has(k))) {
+    if (encoded.length <= FORM_COOKIE_VALUE_MAX) break;
+    delete kept[key];
+    encoded = encode();
+  }
+  while (encoded.length > FORM_COOKIE_VALUE_MAX) {
+    // `first_seen_at` is the record's point (and short): it is never the one dropped.
+    const longest = Object.keys(kept)
+      .filter((k) => k !== "first_seen_at")
+      .sort((a, b) => encodeURIComponent(kept[b]!).length - encodeURIComponent(kept[a]!).length)[0];
+    if (!longest) break;
+    delete kept[longest];
+    encoded = encode();
+  }
+  return encoded;
+}
+
+function writeCookie(jar: CookieJar, name: string, value: Record<string, string>, href: string, maxAgeS: number | null): void {
   const secure = href.startsWith("https:") ? "; Secure" : "";
   const maxAge = maxAgeS === null ? "" : `; Max-Age=${maxAgeS}`;
-  jar.cookie = `${name}=${encodeURIComponent(JSON.stringify(value))}; Path=/; SameSite=Lax${maxAge}${secure}`;
+  jar.cookie = `${name}=${cookieValue(value)}; Path=/; SameSite=Lax${maxAge}${secure}`;
 }
 
 /**

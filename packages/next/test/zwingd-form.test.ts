@@ -5,7 +5,8 @@
  *     the read names one; no widget, no x-bot-token otherwise;
  *   - the token goes in x-bot-token, then the widget is reset (single-use);
  *   - BOT_CHECK_FAILED / BOT_CHECK_UNAVAILABLE say their sentences and reset;
- *   - every submit claims WEBSITE_PAGE, sends the site key when set, and the
+ *   - every submit claims WEBSITE_PAGE in meta.channel (never the
+ *     x-form-channel header: no new CORS header), sends the site key when set, and the
  *     tracking fields (page tags, click ids, the browser's time zone).
  */
 import { after, before, test } from "node:test";
@@ -127,7 +128,8 @@ test("botCheck on the form: the widget renders with ITS site key and action; the
   assert.deepEqual(result, { status: "ok", id: "s1", successMessage: "Thanks!" });
   const first = cms.submits()[0]!;
   assert.equal(first.headers["x-bot-token"], "tok-1");
-  assert.equal(first.headers["x-form-channel"], "WEBSITE_PAGE");
+  assert.equal(first.headers["x-form-channel"], undefined, "the claim is not a header");
+  assert.equal((first.body!.meta as Record<string, string>).channel, "WEBSITE_PAGE");
   assert.equal(first.headers["x-form-site-key"], "scpmi-stage");
   assert.deepEqual(ts.resets, ["w1"], "reset after a submit that sent a token");
   assert.equal(handle.current!.awaitingBotCheck, true, "the spent token is gone");
@@ -141,7 +143,7 @@ test("botCheck on the form: the widget renders with ITS site key and action; the
   assert.deepEqual(ts.removed, ["w1"], "the widget is removed with the form");
 });
 
-test("no botCheck on the form: no widget, no x-bot-token; still WEBSITE_PAGE; no site key unless set", async () => {
+test("no botCheck on the form: no widget, no x-bot-token; WEBSITE_PAGE in meta.channel, exactly today's headers", async () => {
   const ts = stubTurnstile();
   const cms = fakeCms({ status: 200, body: FORM }, [OK]);
   const { act, container, handle, unmount } = await mount(cms);
@@ -154,7 +156,9 @@ test("no botCheck on the form: no widget, no x-bot-token; still WEBSITE_PAGE; no
   const sent = cms.submits()[0]!;
   assert.equal(sent.headers["x-bot-token"], undefined);
   assert.equal(sent.headers["x-form-site-key"], undefined);
-  assert.equal(sent.headers["x-form-channel"], "WEBSITE_PAGE");
+  assert.equal(sent.headers["x-form-channel"], undefined, "no new header: works before cms allows it in CORS");
+  assert.equal((sent.body!.meta as Record<string, string>).channel, "WEBSITE_PAGE");
+  assert.deepEqual(Object.keys(sent.headers).sort(), ["accept", "content-type", "realm"], "exactly today's headers");
   await unmount();
 });
 

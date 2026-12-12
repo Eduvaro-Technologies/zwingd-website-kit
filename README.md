@@ -325,7 +325,7 @@ Show a workspace's published form on your own pages, in your own design, and sub
 | `apiUrl` | The Forms API (CMS) address, for example `https://cms.example.com`. https, or http on localhost | Always |
 | `realm` | The `realm` header | Always |
 | `siteKey` | `x-form-site-key: <key>`: the site key your workspace admin registered for this site (Forms › sites). An identifier, not a secret | Only when set. Needed on **server-side submits** (Server Actions, route handlers): they have no browser `Origin`, so without it the submission's origin site reads "Not recorded" |
-| `channel` | `x-form-channel`: `WEBSITE_PAGE`, `EMBED` or `HOSTED_PAGE` | Only when set. `useZwingdForm` always sends `WEBSITE_PAGE`. The server records a claim only when it can confirm it, and never refuses a submission over it |
+| `channel` | `x-form-channel`: `WEBSITE_PAGE`, `EMBED` or `HOSTED_PAGE` | Only when set on `createFormsClient` (meant for server-side callers; from a browser the header needs cms-backend#340's CORS). `useZwingdForm` claims `WEBSITE_PAGE` in `meta.channel` instead, which cms reads the same way, so a browser submit needs no new header. The server records a claim only when it can confirm it, and never refuses a submission over it |
 | the widget's token | `x-bot-token: <token>` | Only when the form read returned `botCheck` and the widget gave a token. Never an empty header |
 
 Suggested environment names: `ZWINGD_FORMS_API_URL`, `ZWINGD_REALM` and `ZWINGD_FORM_SITE_KEY` on the server. All three are public values, so a browser form may read them as `NEXT_PUBLIC_*`.
@@ -363,7 +363,7 @@ export function Enquiry({ form, country }: { form: PublicForm | null; country: s
 
 - **Bot check.** When your workspace's bot protection is on, the form read carries `botCheck: { provider: "turnstile", siteKey, action }`. `<FormBotCheck form={zf} />` then draws Cloudflare's Turnstile widget with that site key and action; otherwise it draws nothing. Your Content-Security-Policy must allow `https://challenges.cloudflare.com` in `script-src` and `frame-src`. If the script cannot load, the submit goes without a token and the workspace's setting decides: **observe** (the default) stores it, **enforce** refuses it.
 - **Tokens are single-use.** The widget is reset after every submit that sent a token, and after a bot-check refusal. `zf.awaitingBotCheck` is true while the form asks for the widget and it has no token yet; you may disable the button on it. It turns false if the widget cannot run (a blocked script, a widget error), so the form is never stuck.
-- **Needs cms-backend#340 and #342 deployed first.** A browser submit sends `x-form-channel` (and `x-form-site-key` / `x-bot-token` when it has them); until the Forms API allows these headers in CORS, the browser's preflight stops the submit and the result is `unavailable`. Server-side submits have no preflight.
+- **Deploy order.** Without `siteKey`, a browser submit sends no new header: the channel goes in `meta.channel`, and `x-bot-token` is sent only once cms answers `botCheck` (cms-backend#342, which also allows the header in CORS). So it works whatever order cms is deployed in. `siteKey` in the browser sends `x-form-site-key`, which needs cms-backend#340 deployed first (it allows the header in CORS); until then the browser's preflight stops the submit and the result is `unavailable`. Server-side submits have no preflight.
 - **Results** (`zf.result.status`) and the visitor's sentence (`zf.error`):
 
 | `status` | What happened | `zf.error` (default; pass `copy` for your own) |

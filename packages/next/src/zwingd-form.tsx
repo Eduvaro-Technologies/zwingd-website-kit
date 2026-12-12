@@ -12,9 +12,12 @@
  *   </form>
  *   <FormAttributionCapture />                         // once per page (root layout), after consent if your site needs it
  *
- * Every submit sends `x-form-channel: WEBSITE_PAGE`, `x-form-site-key` when
- * `siteKey` is set, `x-bot-token` only when the widget gave a token, and the
- * tracking fields (`formAttributionMeta`). Tokens are single-use: the widget is
+ * Every submit claims the channel in `meta.channel: "WEBSITE_PAGE"` (not the
+ * `x-form-channel` header, so a browser submit needs no new CORS header and
+ * works whatever order cms is deployed in), sends `x-form-site-key` when
+ * `siteKey` is set, `x-bot-token` only when the widget gave a token (a token
+ * exists only once cms answers `botCheck`, so its CORS already allows it), and
+ * the tracking fields (`formAttributionMeta`). Tokens are single-use: the widget is
  * reset after every submit that sent one, and after a bot-check refusal.
  * Without `botCheck` on the form, no widget is drawn and no header is sent,
  * which is exactly today's request.
@@ -33,6 +36,9 @@ import {
   type PublicForm,
   type PublicFormBotCheck,
 } from "@zwingd-ce/website-kit";
+
+/** The channel a kit-rendered page form claims, sent as `meta.channel`. */
+const WEBSITE_PAGE_CLAIM = "WEBSITE_PAGE";
 
 /** Cloudflare's script, in explicit-render mode (the page renders the widget itself). */
 export const TURNSTILE_SCRIPT_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
@@ -117,9 +123,9 @@ function pageCookies(): string {
 
 export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   const { slug, apiUrl, realm, siteKey = null, fetch: fetchImpl } = options;
-  // A kit-rendered form is on one of the workspace's own pages: it claims WEBSITE_PAGE.
+  // No `channel` option: the claim travels in `meta` (see submit), never as a header.
   const client = useMemo(
-    () => createFormsClient({ apiUrl, realm, siteKey, channel: "WEBSITE_PAGE", ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
+    () => createFormsClient({ apiUrl, realm, siteKey, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
     [apiUrl, realm, siteKey, fetchImpl]
   );
 
@@ -183,7 +189,10 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
             pageUrl: typeof location === "undefined" ? null : location.href,
             place: { ...place, timezone: place.timezone ?? browserTimezone() },
           });
-          answer = await client.submit(slug, { data, meta, botToken: sent, ...extras });
+          // A kit-rendered form is on one of the workspace's own pages: it claims
+          // WEBSITE_PAGE. cms reads `meta.channel` as it reads the header, and
+          // keeps it as a known key (never counted as dropped).
+          answer = await client.submit(slug, { data, meta: { ...meta, channel: WEBSITE_PAGE_CLAIM }, botToken: sent, ...extras });
         } catch {
           // The client answers every failure as a result; this is a last guard so
           // the button never stays busy.

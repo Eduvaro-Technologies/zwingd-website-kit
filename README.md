@@ -314,6 +314,113 @@ A member signed in on your website registers for an event without typing a name,
 
 A consent's `labelHtml` is the workspace's own wording, sanitised by the platform; draw it as the guest form does.
 
+## 8a. Forms (the Forms API)
+
+Show a workspace's published form on your own pages, in your own design, and submit it with the bot check and the campaign data the workspace's reports need. It calls the public Forms API (`GET /api/v1/forms/:slug`, `POST /api/v1/forms/:slug/submit`, with the `realm` header), as documented in cms-backend's `docs/forms-api.md` (attribution contract v1).
+
+**Everything here is optional.** A client made with only `apiUrl` and `realm` sends exactly the request client sites send today. Each extra header is sent only when there is a value, so upgrading the kit changes nothing until you use the options below.
+
+| Option | What it sends | When |
+|---|---|---|
+| `apiUrl` | The Forms API (CMS) address, for example `https://cms.example.com`. https, or http on localhost | Always |
+| `realm` | The `realm` header | Always |
+| `siteKey` | `x-form-site-key: <key>`: the site key your workspace admin registered for this site (Forms › sites). An identifier, not a secret | Only when set. Needed on **server-side submits** (Server Actions, route handlers): they have no browser `Origin`, so without it the submission's origin site reads "Not recorded" |
+| `channel` | `x-form-channel`: `WEBSITE_PAGE`, `EMBED` or `HOSTED_PAGE` | Only when set. `useZwingdForm` always sends `WEBSITE_PAGE`. The server records a claim only when it can confirm it, and never refuses a submission over it |
+| the widget's token | `x-bot-token: <token>` | Only when the form read returned `botCheck` and the widget gave a token. Never an empty header |
+
+Suggested environment names: `ZWINGD_FORMS_API_URL`, `ZWINGD_REALM` and `ZWINGD_FORM_SITE_KEY` on the server. All three are public values, so a browser form may read them as `NEXT_PUBLIC_*`.
+
+### In the browser: `useZwingdForm` (Next)
+
+```tsx
+"use client";
+import { FormBotCheck, useZwingdForm, type PublicForm } from "@zwingd-ce/website-kit-next/client";
+
+export function Enquiry({ form, country }: { form: PublicForm | null; country: string | null }) {
+  const zf = useZwingdForm({
+    slug: "enquiry",
+    apiUrl: process.env.NEXT_PUBLIC_ZWINGD_FORMS_API_URL!,
+    realm: process.env.NEXT_PUBLIC_ZWINGD_REALM!,
+    siteKey: process.env.NEXT_PUBLIC_ZWINGD_FORM_SITE_KEY, // optional
+    form, // optional: read on the server with createFormsClient(...).getForm(slug); else the hook reads it
+    place: { country },
+  });
+  if (zf.result?.status === "ok") return <p>{zf.result.successMessage ?? "Thank you."}</p>;
+  const send = (el: HTMLFormElement) => {
+    const { website, ...answers } = Object.fromEntries(new FormData(el)); // `website` is the hidden bait field
+    void zf.submit(answers, { website: String(website ?? "") });
+  };
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); send(e.currentTarget); }}>
+      {/* your fields, from zf.form?.fields, and the hidden bait field `website` */}
+      <FormBotCheck form={zf} />
+      {zf.error && <p role="alert">{zf.error}</p>}
+      <button disabled={zf.submitting}>{zf.form?.submitLabel ?? "Send"}</button>
+    </form>
+  );
+}
+```
+
+- **Bot check.** When your workspace's bot protection is on, the form read carries `botCheck: { provider: "turnstile", siteKey, action }`. `<FormBotCheck form={zf} />` then draws Cloudflare's Turnstile widget with that site key and action; otherwise it draws nothing. Your Content-Security-Policy must allow `https://challenges.cloudflare.com` in `script-src` and `frame-src`. If the script cannot load, the submit goes without a token and the workspace's setting decides: **observe** (the default) stores it, **enforce** refuses it.
+- **Tokens are single-use.** The widget is reset after every submit that sent a token, and after a bot-check refusal. `zf.awaitingBotCheck` is true while the form asks for the widget and it has no token yet; you may disable the button on it.
+- **Results** (`zf.result.status`) and the visitor's sentence (`zf.error`):
+
+| `status` | What happened | `zf.error` (default; pass `copy` for your own) |
+|---|---|---|
+| `ok` | Stored. `successMessage` is the form's own | null |
+| `bot-check-failed` | `400 BOT_CHECK_FAILED`: enforce, and no token or a bad one | "We couldn't confirm you're human. Please try again." |
+| `bot-check-unavailable` | `503 BOT_CHECK_UNAVAILABLE`: the check could not run | "Verification is temporarily unavailable. Please try again shortly." |
+| `refused` | Another 400: an answer was refused. `message` is the API's sentence for you, not the visitor | "Some answers weren't accepted. Please check them and try again." |
+| `not-found` | The form is unknown, a draft, paused or removed | "This form is no longer available." |
+| `rate-limited` | 429: the form's daily limit | "This form can't take more answers today. Please try again tomorrow." |
+| `unavailable` | Down, busy, a timeout or an answer the kit cannot read | "We couldn't send the form. Please try again." |
+
+A submit is never retried, and only one runs at a time.
+
+### Tracking fields
+
+Every submit sends what the kit knows of the attribution contract in `meta`, and leaves out what it does not know (the server shows it as "Not recorded"; nothing is guessed):
+
+- **Page:** `pageUrl` (the page the form is on), `landingPageUrl`, `initialReferrer`, `lastReferrer`. Addresses are sent **without their query or fragment**, which can hold personal data.
+- **This visit:** `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_id`, `utm_keyword`. The page's own tags when it has any, else the ones this visit arrived with.
+- **First visit:** the same tags as `first_utm_*`, and `first_seen_at`.
+- **Ad clicks:** `gclid`, `gbraid`, `wbraid`, `fbclid`, `msclkid`, `li_fat_id`, `ttclid`.
+- **Place:** `timezone` from the visitor's browser; `country` and `city` only when you pass them in `place`, from your own source (for example your edge's geo headers).
+
+Mount `<FormAttributionCapture />` once, in your root layout, to keep the visit and the first visit between pages. It keeps two first-party cookies:
+
+| Cookie | Holds | Lifetime |
+|---|---|---|
+| `zw_form_first` | The first visit's campaign tags and `first_seen_at`. Written once, when there is none, and **never overwritten**: a later campaign is a later touch | 90 days |
+| `zw_form_visit` | This visit's campaign tags and click ids, its landing page and its external referrers (no query) | The browser session |
+
+They hold campaign tags, click ids, a time and page addresses only, never personal data. If your site asks for consent before marketing cookies, render it only after consent (`<FormAttributionCapture enabled={consented} />`). Without it, a submit still sends the page's own tags, click ids, address and time zone.
+
+### On the server: Server Actions and route handlers
+
+```ts
+"use server";
+import { headers } from "next/headers";
+import { createFormsClient } from "@zwingd-ce/website-kit";
+import { formSubmitContext } from "@zwingd-ce/website-kit-next/server";
+
+const forms = createFormsClient({ apiUrl: process.env.ZWINGD_FORMS_API_URL!, realm: process.env.ZWINGD_REALM!, siteKey: process.env.ZWINGD_FORM_SITE_KEY });
+
+export async function submitEnquiry(formData: FormData) {
+  const ctx = await formSubmitContext({ place: { country: (await headers()).get("x-vercel-ip-country") } });
+  return forms.submit("enquiry", {
+    data: { email: String(formData.get("email") ?? "") },
+    website: String(formData.get("website") ?? ""),
+    botToken: String(formData.get("cf-turnstile-response") ?? ""), // the widget's token, posted with the form
+    ...ctx, // meta, and the visitor's user agent and forwarded-for
+  });
+}
+```
+
+`formSubmitContext()` reads the page from the request's `referer`, the two attribution cookies, and the visitor's `user-agent` and `x-forwarded-for`, so the submission's device is the visitor's, not your server's. In the page's form, draw the widget with `<FormBotCheck check={form.botCheck} key={attempt} />`: Turnstile then puts its token in the form as `cf-turnstile-response`, which the action forwards as `botToken`. Tokens are single-use, so change `key` after each submit to draw a fresh widget. The client sends `x-bot-token` only when it is not empty. Other servers use `createFormsClient` and `formAttributionMeta({ cookies, pageUrl, place })` from the core in the same way.
+
+The consent block (cms-backend#337) is not in the kit yet; it comes with Phase 2.
+
 ## 9. What never to do
 
 - Never prefix a `ZWINGD_*` setting with `NEXT_PUBLIC_`, or send the client secret, the session token or the order token anywhere but where the kit sends them.
@@ -324,6 +431,8 @@ A consent's `labelHtml` is the workspace's own wording, sanitised by the platfor
 - Never show a sign-in form or collect a password on your website. The only code your website takes is the checkout code step (section 7a), through the kit's routes.
 - Never send the checkout proof to page JavaScript, an address, storage, analytics or a log: the kit keeps it in an HttpOnly cookie. The continue nonce reaches only the thank-you button's press handler, which puts it in the body of a form POST. Never store it, log it or put it in an address.
 - Never mint the continue nonce on a page load. Only the buyer's press on the thank-you button does.
+- Never put a visitor's answers or contact details in `meta` or in the attribution cookies. They carry campaign data only.
+- Never reuse a Turnstile token: the kit resets the widget after each submit that sent one.
 
 ## What the kit does for you
 

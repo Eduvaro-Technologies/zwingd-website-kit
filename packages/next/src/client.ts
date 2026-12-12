@@ -1,4 +1,4 @@
-/** @zwingd-ce/website-kit-next/client - Client Components: the header button and the member provider. */
+/** @zwingd-ce/website-kit-next/client - Client Components: the header button, the member provider, and the Forms API hook and widget. */
 export { AccountButton, DEFAULT_ACCOUNT_LABELS } from "./account-button.tsx";
 export type { AccountButtonLabels, AccountButtonProps } from "./account-button.tsx";
 export { MemberProvider, useCourseUrl, useMember, useMemberState } from "./member-provider.tsx";
@@ -37,3 +37,8 @@ export type {
   StoredCheckout,
   StoredVerifiedCheckout,
 } from "@zwingd-ce/website-kit";
+// Forms API on the website's own pages (Forms epic R7, #23): the bot-check widget, the tracking fields, WEBSITE_PAGE.
+export { FormAttributionCapture, FormBotCheck, TURNSTILE_SCRIPT_SRC, useZwingdForm } from "./zwingd-form.tsx";
+export type { FormAttributionCaptureProps, FormBotCheckBinding, FormBotCheckProps, FormBotCheckWidget, UseZwingdFormOptions, ZwingdForm } from "./zwingd-form.tsx";
+export { captureFormAttribution, createFormsClient, FORM_COPY, formSubmitMessage } from "@zwingd-ce/website-kit";
+export type { FormCopy, FormPlace, FormRead, FormSubmitResult, PublicForm, PublicFormBotCheck, PublicFormField } from "@zwingd-ce/website-kit";

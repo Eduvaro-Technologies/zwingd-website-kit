@@ -1,0 +1,306 @@
+"use client";
+/**
+ * Forms API on a page of the workspace's website (Forms epic R7,
+ * zwingd-website-kit#23). The kit decides; the site draws:
+ *
+ *   const zf = useZwingdForm({ slug, apiUrl, realm, siteKey, form });
+ *   <form onSubmit={(e) => { e.preventDefault(); void zf.submit(answersOf(e.currentTarget)); }}>
+ *     ...your fields, from zf.form.fields...
+ *     <FormBotCheck form={zf} />                       // the Turnstile widget, only when the form asks for it
+ *     {zf.error && <p role="alert">{zf.error}</p>}
+ *     <button disabled={zf.submitting}>{zf.form?.submitLabel ?? "Send"}</button>
+ *   </form>
+ *   <FormAttributionCapture />                         // once per page (root layout), after consent if your site needs it
+ *
+ * Every submit sends `x-form-channel: WEBSITE_PAGE`, `x-form-site-key` when
+ * `siteKey` is set, `x-bot-token` only when the widget gave a token, and the
+ * tracking fields (`formAttributionMeta`). Tokens are single-use: the widget is
+ * reset after every submit that sent one, and after a bot-check refusal.
+ * Without `botCheck` on the form, no widget is drawn and no header is sent,
+ * which is exactly today's request.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+
+import {
+  captureFormAttribution,
+  createFormsClient,
+  formAttributionCookies,
+  formAttributionMeta,
+  formSubmitMessage,
+  type FormCopy,
+  type FormPlace,
+  type FormSubmitResult,
+  type PublicForm,
+  type PublicFormBotCheck,
+} from "@zwingd-ce/website-kit";
+
+/** Cloudflare's script, in explicit-render mode (the page renders the widget itself). */
+export const TURNSTILE_SCRIPT_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+
+/** The part of Turnstile's browser API the kit uses. */
+interface TurnstileApi {
+  render(container: HTMLElement, options: Record<string, unknown>): string | null | undefined;
+  reset(widgetId?: string): void;
+  remove(widgetId?: string): void;
+}
+
+/** What `FormBotCheck` hands the hook: a way to reset the widget. */
+export interface FormBotCheckWidget {
+  reset(): void;
+}
+
+/** The hook's half of the widget: spread nowhere, pass `form={zf}` to `FormBotCheck`. */
+export interface FormBotCheckBinding {
+  check: PublicFormBotCheck;
+  onToken(token: string | null): void;
+  widget: MutableRefObject<FormBotCheckWidget | null>;
+}
+
+export interface UseZwingdFormOptions {
+  slug: string;
+  /** The Forms API (CMS) address. A public value. */
+  apiUrl: string;
+  /** The workspace's realm. A public value. */
+  realm: string;
+  /** Optional: the site key the workspace registered for this site. An identifier, not a secret. */
+  siteKey?: string | null;
+  /** The form, when the server already read it (no read in the browser then). */
+  form?: PublicForm | null;
+  /** The visitor's country / city from your own source. The time zone defaults to the browser's. Never guessed. */
+  place?: FormPlace | null;
+  /** Your own wording for the visitor's messages. */
+  copy?: Partial<FormCopy>;
+  /** For tests: the `fetch` to call. */
+  fetch?: typeof fetch;
+}
+
+export interface ZwingdForm {
+  /** The form read: `loading` until the browser's read answers (or `ok` at once with `form`). */
+  read: "loading" | "ok" | "not-found" | "unavailable";
+  form: PublicForm | null;
+  submitting: boolean;
+  /** The last submit's result, or null before the first. */
+  result: FormSubmitResult | null;
+  /** The visitor's sentence for the last submit when it failed, else null. */
+  error: string | null;
+  /** True while the form asks for the widget and the widget has given no token yet. */
+  awaitingBotCheck: boolean;
+  /** Submit the answers. One at a time; never retried. */
+  submit(data: Record<string, unknown>, extras?: { website?: string; sessionId?: string }): Promise<FormSubmitResult>;
+  /** The widget's binding for `<FormBotCheck form={zf} />`; null when the form asks for none. */
+  botCheck: FormBotCheckBinding | null;
+}
+
+function browserTimezone(): string | null {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof zone === "string" && zone !== "" ? zone : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The page's cookies; none where they cannot be read (a sandboxed frame throws). */
+function pageCookies(): string {
+  try {
+    return typeof document === "undefined" ? "" : document.cookie;
+  } catch {
+    return "";
+  }
+}
+
+export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
+  const { slug, apiUrl, realm, siteKey = null, fetch: fetchImpl } = options;
+  // A kit-rendered form is on one of the workspace's own pages: it claims WEBSITE_PAGE.
+  const client = useMemo(
+    () => createFormsClient({ apiUrl, realm, siteKey, channel: "WEBSITE_PAGE", ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
+    [apiUrl, realm, siteKey, fetchImpl]
+  );
+
+  const [form, setForm] = useState<PublicForm | null>(options.form ?? null);
+  const [read, setRead] = useState<ZwingdForm["read"]>(options.form ? "ok" : "loading");
+  const [submitting, setSubmitting] = useState(false);
+  const [result, setResult] = useState<FormSubmitResult | null>(null);
+  const [hasToken, setHasToken] = useState(false);
+  const token = useRef<string | null>(null);
+  const widget = useRef<FormBotCheckWidget | null>(null);
+  const inFlight = useRef<Promise<FormSubmitResult> | null>(null);
+  const latest = useRef(options);
+  latest.current = options;
+
+  useEffect(() => {
+    if (options.form) {
+      setForm(options.form);
+      setRead("ok");
+      return;
+    }
+    let live = true;
+    setRead("loading");
+    void client.getForm(slug).then((answer) => {
+      if (!live) return;
+      setForm(answer.status === "ok" ? answer.form : null);
+      setRead(answer.status);
+    });
+    return () => {
+      live = false;
+    };
+  }, [client, slug, options.form]);
+
+  const onToken = useCallback((value: string | null) => {
+    token.current = value;
+    setHasToken(value !== null);
+  }, []);
+
+  const submit = useCallback(
+    (data: Record<string, unknown>, extras: { website?: string; sessionId?: string } = {}): Promise<FormSubmitResult> => {
+      if (inFlight.current) return inFlight.current;
+      const run = (async () => {
+        setSubmitting(true);
+        const sent = token.current;
+        const place = latest.current.place ?? {};
+        const meta = formAttributionMeta({
+          cookies: formAttributionCookies(pageCookies()),
+          pageUrl: typeof location === "undefined" ? null : location.href,
+          place: { ...place, timezone: place.timezone ?? browserTimezone() },
+        });
+        const answer = await client.submit(slug, { data, meta, botToken: sent, ...extras });
+        // A token is single-use: after any submit that sent one, and after a
+        // bot-check refusal, the widget solves again before the next submit.
+        if (sent || answer.status === "bot-check-failed") {
+          token.current = null;
+          setHasToken(false);
+          widget.current?.reset();
+        }
+        setResult(answer);
+        setSubmitting(false);
+        return answer;
+      })();
+      inFlight.current = run;
+      void run.finally(() => {
+        inFlight.current = null;
+      });
+      return run;
+    },
+    [client, slug]
+  );
+
+  const check = form?.botCheck ?? null;
+  const botCheck = useMemo<FormBotCheckBinding | null>(() => (check ? { check, onToken, widget } : null), [check, onToken]);
+  const error = result ? formSubmitMessage(result, options.copy) : null;
+
+  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken, submit, botCheck };
+}
+
+let turnstileLoading: Promise<TurnstileApi | null> | null = null;
+
+/** Load Cloudflare's script once per page; null when it cannot load (blocked, offline). */
+function loadTurnstile(src: string): Promise<TurnstileApi | null> {
+  const w = window as unknown as { turnstile?: TurnstileApi };
+  if (w.turnstile) return Promise.resolve(w.turnstile);
+  if (!turnstileLoading) {
+    turnstileLoading = new Promise((resolve) => {
+      const script = document.createElement("script");
+      script.src = src;
+      script.async = true;
+      script.onload = () => resolve(w.turnstile ?? null);
+      script.onerror = () => {
+        turnstileLoading = null;
+        resolve(null);
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return turnstileLoading;
+}
+
+export interface FormBotCheckProps {
+  /** The hook's answer (`useZwingdForm`). Nothing is drawn when its form asks for no widget. */
+  form?: Pick<ZwingdForm, "botCheck">;
+  /**
+   * Instead of `form`, for a form posted to a Server Action: the read's
+   * `botCheck`. The widget then puts its token in the form as
+   * `cf-turnstile-response`, for the action to pass as `botToken`. Tokens are
+   * single-use: draw it again (a new React `key`) after each submit.
+   */
+  check?: PublicFormBotCheck | null;
+  className?: string;
+  /** The widget's theme. Default `auto`. */
+  theme?: "auto" | "light" | "dark";
+  /** Cloudflare's script address. Default `TURNSTILE_SCRIPT_SRC`. */
+  scriptSrc?: string;
+}
+
+/**
+ * The Turnstile widget the form's `botCheck` names (its site key and action),
+ * or nothing. If the script cannot load, the submit goes without a token and
+ * the workspace's setting decides (observe stores it; enforce refuses it).
+ * Your Content-Security-Policy must allow `https://challenges.cloudflare.com`
+ * in `script-src` and `frame-src`.
+ */
+export function FormBotCheck({ form, check, className, theme = "auto", scriptSrc = TURNSTILE_SCRIPT_SRC }: FormBotCheckProps) {
+  const binding = form?.botCheck ?? null;
+  const container = useRef<HTMLDivElement | null>(null);
+  const shown = binding?.check ?? check ?? null;
+  const siteKey = shown?.siteKey;
+  const action = shown?.action;
+  const onToken = binding?.onToken;
+  const widget = binding?.widget;
+
+  useEffect(() => {
+    if (!siteKey || !action) return;
+    let live = true;
+    let api: TurnstileApi | null = null;
+    let id: string | null = null;
+    void loadTurnstile(scriptSrc).then((loaded) => {
+      if (!live || !loaded || !container.current) return;
+      api = loaded;
+      // With the hook, the token reaches it through the callback and no hidden
+      // input is added (it would be posted as an unknown answer). Without it,
+      // Turnstile's own `cf-turnstile-response` input carries the token.
+      const hooked = onToken
+        ? {
+            "response-field": false,
+            callback: (value: unknown) => onToken(typeof value === "string" && value !== "" ? value : null),
+            "expired-callback": () => onToken(null),
+            "error-callback": () => onToken(null),
+          }
+        : { "response-field": true };
+      id = loaded.render(container.current, { sitekey: siteKey, action, theme, ...hooked }) ?? null;
+      if (widget) {
+        widget.current = {
+          reset: () => {
+            onToken?.(null);
+            if (id !== null) api?.reset(id);
+          },
+        };
+      }
+    });
+    return () => {
+      live = false;
+      if (widget) widget.current = null;
+      onToken?.(null);
+      if (api && id !== null) api.remove(id);
+    };
+  }, [siteKey, action, onToken, widget, theme, scriptSrc]);
+
+  if (!shown) return null;
+  return <div ref={container} className={className} />;
+}
+
+export interface FormAttributionCaptureProps {
+  /** False keeps nothing (e.g. until the visitor consents). Default true. */
+  enabled?: boolean;
+}
+
+/**
+ * Keeps this page load's campaign tags and click ids in the kit's first-party
+ * cookies (`captureFormAttribution`): the first visit's tags once, never
+ * overwritten, and this visit's. Mount it once per page, in the root layout.
+ * Draws nothing.
+ */
+export function FormAttributionCapture({ enabled = true }: FormAttributionCaptureProps) {
+  useEffect(() => {
+    if (enabled) captureFormAttribution();
+  }, [enabled]);
+  return null;
+}

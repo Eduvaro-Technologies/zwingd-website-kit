@@ -17,6 +17,10 @@
  *   - `x-form-channel`: the channel the site claims, e.g. `WEBSITE_PAGE` for a
  *     form drawn on one of the workspace's own pages. The server records it
  *     only when it can confirm it; it never refuses a submission over it.
+ *   - `consents` (Forms epic B1, cms-backend#337): one answer per Consent block
+ *     of the form - `{ key, accepted, presentedTicked, wordingVersion }`. Sent
+ *     only when given; the wording is never sent (the CMS records the version's
+ *     own words). See `consentBlocksOf` / `consentAnswersOf`.
  * A client configured with only `apiUrl` and `realm` sends exactly today's request.
  *
  * ⛔ A submit is never retried (it would store the answers twice).
@@ -39,6 +43,11 @@ export const BOT_CHECK_UNAVAILABLE = "BOT_CHECK_UNAVAILABLE";
 
 export const FORM_READ_TIMEOUT_MS = 10_000;
 export const FORM_SUBMIT_TIMEOUT_MS = 15_000;
+
+/** A consent item key (cms-backend `CONSENT_KEY_RE`). */
+const CONSENT_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,39}$/;
+/** The most consent answers one submit carries (cms-backend `CONSENT_BLOCKS_MAX`). */
+export const FORM_CONSENTS_MAX = 12;
 
 /** The site key's shape the workspace can register (`docs/forms-api.md` §3.4). */
 const SITE_KEY = /^[a-z0-9-]{3,64}$/;
@@ -92,6 +101,100 @@ export interface PublicFormField {
   [extra: string]: unknown;
 }
 
+/**
+ * Forms B1 (cms-backend#337): a Consent block's item, as the form read delivers
+ * it in `field.consent`. Draw `wording` exactly, as plain text with its line
+ * breaks, beside a tick box. Draw the box unticked unless `allowPreTicked`.
+ */
+export interface PublicFormConsent {
+  key: string;
+  version: number;
+  wording: string;
+  required: boolean;
+  allowPreTicked: boolean;
+}
+
+/** A Consent block of the form: its field key and its item. */
+export interface FormConsentBlock {
+  fieldKey: string;
+  consent: PublicFormConsent;
+}
+
+/** One answer in the submit's `consents`. */
+export interface FormConsentAnswer {
+  /** The item key (`consent.key`). */
+  key: string;
+  /** The visitor ticked the box. */
+  accepted: boolean;
+  /** The page drew the box already ticked (refused unless the item allows it). */
+  presentedTicked?: boolean;
+  /** The wording version the page drew (`consent.version`); a changed wording is then refused 409, never recorded wrongly. */
+  wordingVersion?: number;
+}
+
+function consentOf(value: unknown): PublicFormConsent | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.key !== "string" || !CONSENT_KEY.test(v.key)) return null;
+  if (typeof v.wording !== "string" || v.wording.trim() === "") return null;
+  if (typeof v.version !== "number" || !Number.isInteger(v.version) || v.version < 1) return null;
+  return { key: v.key, version: v.version, wording: v.wording, required: v.required === true, allowPreTicked: v.allowPreTicked === true };
+}
+
+/** The form's Consent blocks, in form order (a block without a readable item is left out). [] for any other form. */
+export function consentBlocksOf(form: Pick<PublicForm, "fields"> | null | undefined): FormConsentBlock[] {
+  const out: FormConsentBlock[] = [];
+  for (const f of form?.fields ?? []) {
+    if (f.type !== "consent") continue;
+    const consent = consentOf(f.consent);
+    if (consent) out.push({ fieldKey: f.key, consent });
+  }
+  return out;
+}
+
+/** A box's answer as a site may hold it: true, "true", "on", "yes" (any case) or "1" is ticked; anything else is not. */
+export function isTicked(value: unknown): boolean {
+  if (value === true) return true;
+  return typeof value === "string" && ["true", "on", "yes", "1"].includes(value.trim().toLowerCase());
+}
+
+/**
+ * The submit's `consents` for a form: one answer per Consent block, ticked when
+ * `ticked[fieldKey]` (or `ticked[consent.key]`) is ticked (`isTicked`).
+ * `presentedTicked` is true only when the box is in `drawnTicked` (by field
+ * key) AND the item allows a pre-ticked box, so the kit never claims a box
+ * was shown ticked when the CMS would refuse it, or when it was not.
+ */
+export function consentAnswersOf(
+  form: Pick<PublicForm, "fields"> | null | undefined,
+  ticked: Record<string, unknown>,
+  drawnTicked: Iterable<string> = []
+): FormConsentAnswer[] {
+  const drawn = new Set(drawnTicked);
+  return consentBlocksOf(form).map(({ fieldKey, consent }) => ({
+    key: consent.key,
+    accepted: isTicked(ticked[fieldKey] ?? ticked[consent.key]),
+    presentedTicked: consent.allowPreTicked && drawn.has(fieldKey),
+    wordingVersion: consent.version,
+  }));
+}
+
+/** The answers to send: well-formed entries only (key, boolean accepted), at most FORM_CONSENTS_MAX; undefined when none. */
+function consentsToSend(value: unknown): FormConsentAnswer[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: FormConsentAnswer[] = [];
+  for (const entry of value) {
+    const e = entry as Partial<FormConsentAnswer> | null;
+    if (!e || typeof e.key !== "string" || !CONSENT_KEY.test(e.key) || typeof e.accepted !== "boolean") continue;
+    const answer: FormConsentAnswer = { key: e.key, accepted: e.accepted };
+    if (typeof e.presentedTicked === "boolean") answer.presentedTicked = e.presentedTicked;
+    if (typeof e.wordingVersion === "number" && Number.isInteger(e.wordingVersion) && e.wordingVersion >= 1) answer.wordingVersion = e.wordingVersion;
+    out.push(answer);
+    if (out.length >= FORM_CONSENTS_MAX) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export interface PublicForm {
   id: string;
   slug: string;
@@ -117,6 +220,8 @@ export interface FormSubmission {
   sessionId?: string;
   /** The Turnstile token. Sent as `x-bot-token` only when it is a non-empty string. */
   botToken?: string | null;
+  /** Forms B1: one answer per Consent block (`consentAnswersOf`). Sent only when there is one. */
+  consents?: FormConsentAnswer[] | null;
   /** Server-side submits: the VISITOR's user agent and forwarded-for, so the device is theirs. */
   userAgent?: string | null;
   forwardedFor?: string | null;
@@ -126,7 +231,9 @@ export interface FormSubmission {
  *   - `ok`: stored. `successMessage` is the form's own, or null.
  *   - `bot-check-failed`: 400 `BOT_CHECK_FAILED` (enforce, no or a bad token). Reset the widget; the person tries again.
  *   - `bot-check-unavailable`: 503 `BOT_CHECK_UNAVAILABLE`. Try again shortly.
- *   - `refused`: another 400 (an answer refused). `message` is the API's sentence, for the developer, not the visitor.
+ *   - `refused`: another 400 (an answer refused, a required consent not ticked, or a box shown ticked that the
+ *     consent does not allow). `message` is the API's sentence, for the developer, not the visitor.
+ *   - `consent-changed`: 409, a consent's wording changed after the page read the form (B1). Read the form again.
  *   - `not-found`: the form is unknown, a draft, paused or removed.
  *   - `rate-limited`: 429, the form's daily limit.
  *   - `unavailable`: down, busy, a timeout or an answer the kit cannot read.
@@ -136,6 +243,7 @@ export type FormSubmitResult =
   | { status: "bot-check-failed" }
   | { status: "bot-check-unavailable" }
   | { status: "refused"; message: string | null }
+  | { status: "consent-changed" }
   | { status: "not-found" }
   | { status: "rate-limited" }
   | { status: "unavailable" };
@@ -152,6 +260,8 @@ export const FORM_COPY = {
   /** cms-backend#336's own sentence for `BOT_CHECK_UNAVAILABLE`. */
   botCheckUnavailable: "Verification is temporarily unavailable. Please try again shortly.",
   refused: "Some answers weren't accepted. Please check them and try again.",
+  /** B1: a consent's wording changed since the page loaded (Helm signs the wording). */
+  consentChanged: "This form was just updated. Please reload the page and try again.",
   notFound: "This form is no longer available.",
   rateLimited: "This form can't take more answers today. Please try again tomorrow.",
   unavailable: "We couldn't send the form. Please try again.",
@@ -171,6 +281,8 @@ export function formSubmitMessage(result: FormSubmitResult, copy: Partial<FormCo
       return c.botCheckUnavailable;
     case "refused":
       return c.refused;
+    case "consent-changed":
+      return c.consentChanged;
     case "not-found":
       return c.notFound;
     case "rate-limited":
@@ -337,6 +449,9 @@ export function createFormsClient(options: FormsClientOptions): FormsClient {
       if (meta) body.meta = meta;
       if (typeof submission.website === "string") body.website = submission.website;
       if (typeof submission.sessionId === "string" && submission.sessionId !== "") body.sessionId = submission.sessionId;
+      // B1: only when there is an answer, so every other submit's body is exactly today's.
+      const consents = consentsToSend(submission.consents);
+      if (consents) body.consents = consents;
 
       const res = await call(`${slug}/submit`, { method: "POST", headers, json: body }, submitMs);
       if (!res) return { status: "unavailable" };
@@ -350,6 +465,7 @@ export function createFormsClient(options: FormsClientOptions): FormsClient {
       if (res.status === 400) return { status: "refused", message: messageOf(res.body) };
       if (res.status === 404) return { status: "not-found" };
       if (res.status === 429) return { status: "rate-limited" };
+      if (res.status === 409) return { status: "consent-changed" };
       return { status: "unavailable" };
     },
   };

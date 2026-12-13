@@ -327,3 +327,63 @@ test("after a failed submit the form is not busy: submitting is false and the me
   assert.equal(container.querySelector('[role="alert"]')!.textContent, "We couldn't send the form. Please try again.");
   await unmount();
 });
+
+// Forms B1 (cms-backend#337): Consent blocks.
+const CONSENT_FORM = {
+  ...FORM,
+  fields: [
+    { key: "email", label: "Email", type: "email" },
+    {
+      key: "newsBox",
+      label: "Course news",
+      type: "consent",
+      consentKey: "news",
+      consentVersion: 2,
+      required: true,
+      consent: { key: "news", version: 2, wording: "I agree to receive course news.", required: true, allowPreTicked: false },
+    },
+  ],
+};
+
+test("a Consent block: the hook lists it, takes the tick out of data and sends it in consents with the version drawn", async () => {
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [OK, OK]);
+  const { act, handle, unmount } = await mount(cms);
+  assert.deepEqual(handle.current!.consents, [{ fieldKey: "newsBox", consent: CONSENT_FORM.fields[1]!.consent }]);
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: "on" });
+  });
+  const body = cms.submits()[0]!.body!;
+  assert.deepEqual(body.data, { email: "a@example.org" });
+  assert.deepEqual(body.consents, [{ key: "news", accepted: true, presentedTicked: false, wordingVersion: 2 }]);
+  assert.ok(!JSON.stringify(body).includes("course news"), "the wording is never sent");
+
+  // A box the page claims it drew ticked: the item does not allow it, so the kit never says so.
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: true }, { consentsShownTicked: ["newsBox"] });
+  });
+  assert.equal((cms.submits()[1]!.body!.consents as { presentedTicked: boolean }[])[0]!.presentedTicked, false);
+  await unmount();
+});
+
+test("a form without a Consent block sends no consents key (today's body)", async () => {
+  const cms = fakeCms({ status: 200, body: FORM }, [OK]);
+  const { act, handle, unmount } = await mount(cms);
+  assert.deepEqual(handle.current!.consents, []);
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org" });
+  });
+  assert.equal("consents" in cms.submits()[0]!.body!, false);
+  await unmount();
+});
+
+test("a 409 (the consent wording changed) says to reload", async () => {
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [{ status: 409, body: { error: { message: "changed" } } }]);
+  const { act, container, handle, unmount } = await mount(cms);
+  let result: unknown;
+  await act(async () => {
+    result = await handle.current!.submit({ email: "a@example.org", newsBox: "on" });
+  });
+  assert.deepEqual(result, { status: "consent-changed" });
+  assert.equal(container.querySelector("[role=alert]")?.textContent, "This form was just updated. Please reload the page and try again.");
+  await unmount();
+});

@@ -21,11 +21,23 @@
  * reset after every submit that sent one, and after a bot-check refusal.
  * Without `botCheck` on the form, no widget is drawn and no header is sent,
  * which is exactly today's request.
+ *
+ * Consent blocks (Forms epic B1, cms-backend#337): `zf.consents` lists the
+ * form's Consent blocks. Draw each `consent.wording` exactly (plain text, line
+ * breaks kept) beside a tick box named by its `fieldKey`, unticked unless
+ * `consent.allowPreTicked` and you choose to tick it. On submit the hook takes
+ * each block's tick out of `data` (true, "on", "yes"...) and sends it in
+ * `consents` with the wording version drawn; pass `extras.consentsShownTicked`
+ * (field keys) for the boxes you drew already ticked. A form without Consent
+ * blocks sends exactly today's body.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 
 import {
   captureFormAttribution,
+  consentAnswersOf,
+  consentBlocksOf,
+  type FormConsentBlock,
   createFormsClient,
   formAttributionCookies,
   formAttributionMeta,
@@ -82,6 +94,14 @@ export interface UseZwingdFormOptions {
   fetch?: typeof fetch;
 }
 
+/** What a submit may add besides the answers. */
+export interface FormSubmitExtras {
+  website?: string;
+  sessionId?: string;
+  /** Forms B1: the Consent blocks (field keys) the page drew already ticked. Default none. */
+  consentsShownTicked?: Iterable<string>;
+}
+
 export interface ZwingdForm {
   /** The form read: `loading` until the browser's read answers (or `ok` at once with `form`). */
   read: "loading" | "ok" | "not-found" | "unavailable";
@@ -97,8 +117,10 @@ export interface ZwingdForm {
    * error): the submit then goes without a token and the workspace decides.
    */
   awaitingBotCheck: boolean;
+  /** Forms B1: the form's Consent blocks, in form order ([] when it has none). */
+  consents: FormConsentBlock[];
   /** Submit the answers. One at a time; never retried. */
-  submit(data: Record<string, unknown>, extras?: { website?: string; sessionId?: string }): Promise<FormSubmitResult>;
+  submit(data: Record<string, unknown>, extras?: FormSubmitExtras): Promise<FormSubmitResult>;
   /** The widget's binding for `<FormBotCheck form={zf} />`; null when the form asks for none. */
   botCheck: FormBotCheckBinding | null;
 }
@@ -138,6 +160,8 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   const token = useRef<string | null>(null);
   const widget = useRef<FormBotCheckWidget | null>(null);
   const inFlight = useRef<Promise<FormSubmitResult> | null>(null);
+  // The form the submit reads its Consent blocks from (the latest read).
+  const formRef = useRef<PublicForm | null>(options.form ?? null);
   const latest = useRef(options);
   latest.current = options;
 
@@ -184,7 +208,7 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   }, []);
 
   const submit = useCallback(
-    (data: Record<string, unknown>, extras: { website?: string; sessionId?: string } = {}): Promise<FormSubmitResult> => {
+    (data: Record<string, unknown>, extras: FormSubmitExtras = {}): Promise<FormSubmitResult> => {
       if (inFlight.current) return inFlight.current;
       const run = (async (): Promise<FormSubmitResult> => {
         setSubmitting(true);
@@ -200,7 +224,18 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
           // A kit-rendered form is on one of the workspace's own pages: it claims
           // WEBSITE_PAGE. cms reads `meta.channel` as it reads the header, and
           // keeps it as a known key (never counted as dropped).
-          answer = await client.submit(slug, { data, meta: { ...meta, channel: WEBSITE_PAGE_CLAIM }, botToken: sent, ...extras });
+          // Forms B1: each Consent block's tick leaves `data` (the CMS refuses it there) and goes in `consents`.
+          const { consentsShownTicked, ...rest } = extras;
+          const blocks = consentBlocksOf(formRef.current);
+          const consents = consentAnswersOf(formRef.current, data, consentsShownTicked ?? []);
+          const answers = blocks.length ? Object.fromEntries(Object.entries(data).filter(([k]) => !blocks.some((b) => b.fieldKey === k))) : data;
+          answer = await client.submit(slug, {
+            data: answers,
+            meta: { ...meta, channel: WEBSITE_PAGE_CLAIM },
+            botToken: sent,
+            ...rest,
+            ...(consents.length ? { consents } : {}),
+          });
         } catch {
           // The client answers every failure as a result; this is a last guard so
           // the button never stays busy.
@@ -226,11 +261,13 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
     [client, slug]
   );
 
+  formRef.current = form;
+  const consents = useMemo(() => consentBlocksOf(form), [form]);
   const check = form?.botCheck ?? null;
   const botCheck = useMemo<FormBotCheckBinding | null>(() => (check ? { check, onToken, onFailed, widget } : null), [check, onToken, onFailed]);
   const error = result ? formSubmitMessage(result, options.copy) : null;
 
-  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken && !botFailed, submit, botCheck };
+  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken && !botFailed, submit, botCheck, consents };
 }
 
 let turnstileLoading: Promise<TurnstileApi | null> | null = null;

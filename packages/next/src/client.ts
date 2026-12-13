@@ -39,6 +39,6 @@ export type {
 } from "@zwingd-ce/website-kit";
 // Forms API on the website's own pages (Forms epic R7, #23): the bot-check widget, the tracking fields, WEBSITE_PAGE.
 export { FormAttributionCapture, FormBotCheck, TURNSTILE_SCRIPT_SRC, useZwingdForm } from "./zwingd-form.tsx";
-export type { FormAttributionCaptureProps, FormBotCheckBinding, FormBotCheckProps, FormBotCheckWidget, UseZwingdFormOptions, ZwingdForm } from "./zwingd-form.tsx";
+export type { FormAttributionCaptureProps, FormBotCheckBinding, FormBotCheckProps, FormBotCheckWidget, FormSubmitExtras, UseZwingdFormOptions, ZwingdForm } from "./zwingd-form.tsx";
 export { captureFormAttribution, createFormsClient, FORM_COPY, formSubmitMessage } from "@zwingd-ce/website-kit";
 export type { FormCopy, FormPlace, FormRead, FormSubmitResult, PublicForm, PublicFormBotCheck, PublicFormField } from "@zwingd-ce/website-kit";

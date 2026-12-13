@@ -8,6 +8,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  consentAnswersOf,
+  consentBlocksOf,
   createFormsClient,
   FORM_COPY,
   formSubmitMessage,
@@ -216,4 +218,43 @@ test("answers that cannot be sent (a BigInt, a cycle) are unavailable, never a t
     assert.deepEqual(result, { status: "unavailable" });
     assert.equal(cms.sent.length, 0);
   }
+});
+
+// Forms B1 (cms-backend#337): Consent blocks.
+const consentField = (consent: Record<string, unknown>) => ({ key: "newsBox", label: "Course news", type: "consent", consentKey: "news", consent });
+const NEWS = { key: "news", version: 3, wording: "I agree to receive course news.", required: false, allowPreTicked: true };
+
+test("consentBlocksOf reads the form's Consent blocks; one without a readable item is left out", () => {
+  assert.deepEqual(consentBlocksOf({ fields: [...FORM.fields, consentField(NEWS)] as never }), [{ fieldKey: "newsBox", consent: NEWS }]);
+  assert.deepEqual(consentBlocksOf({ fields: [consentField({ key: "news" })] as never }), []);
+  assert.deepEqual(consentBlocksOf({ fields: FORM.fields as never }), []);
+});
+
+test("consentAnswersOf: ticked by field key or item key; presentedTicked only when drawn ticked AND allowed", () => {
+  const allowed = { fields: [consentField(NEWS)] as never };
+  assert.deepEqual(consentAnswersOf(allowed, { newsBox: "on" }), [{ key: "news", accepted: true, presentedTicked: false, wordingVersion: 3 }]);
+  assert.equal(consentAnswersOf(allowed, { news: true }, ["newsBox"])[0]!.presentedTicked, true);
+  const strict = { fields: [consentField({ ...NEWS, allowPreTicked: false })] as never };
+  assert.equal(consentAnswersOf(strict, { newsBox: true }, ["newsBox"])[0]!.presentedTicked, false);
+  assert.equal(consentAnswersOf(strict, {})[0]!.accepted, false);
+});
+
+test("submit: consents are sent only when given, well-formed entries only, never a wording", async () => {
+  const cms = fakeCms([OK, OK]);
+  const forms = createFormsClient({ apiUrl: CMS, realm: REALM, fetch: cms.fetch });
+  await forms.submit("enquiry", {
+    data: { email: "a@example.org" },
+    consents: [{ key: "news", accepted: true, presentedTicked: false, wordingVersion: 3, wording: "smuggled" } as never, { key: "1bad", accepted: true }],
+  });
+  assert.deepEqual((cms.sent[0]!.body as Record<string, unknown>).consents, [{ key: "news", accepted: true, presentedTicked: false, wordingVersion: 3 }]);
+  await forms.submit("enquiry", { data: { email: "a@example.org" }, consents: [] });
+  assert.deepEqual(cms.sent[1]!.body, { data: { email: "a@example.org" } });
+});
+
+test("a 409 is consent-changed, with its own sentence", async () => {
+  const cms = fakeCms([{ status: 409, body: { error: { message: "changed" } } }]);
+  const forms = createFormsClient({ apiUrl: CMS, realm: REALM, fetch: cms.fetch });
+  const result = await forms.submit("enquiry", { data: {}, consents: [{ key: "news", accepted: true }] });
+  assert.deepEqual(result, { status: "consent-changed" });
+  assert.equal(formSubmitMessage(result), FORM_COPY.consentChanged);
 });

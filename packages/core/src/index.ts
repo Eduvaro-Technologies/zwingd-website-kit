@@ -108,9 +108,16 @@ export {
   FORM_SUBMIT_TIMEOUT_MS,
   FORMS_PATH,
   formSubmitMessage,
+  // Forms B1 (cms-backend#337): Consent blocks.
+  consentAnswersOf,
+  consentBlocksOf,
+  FORM_CONSENTS_MAX,
+  isTicked,
 } from "./forms.ts";
 export type {
   FormChannelClaim,
+  FormConsentAnswer,
+  FormConsentBlock,
   FormCopy,
   FormRead,
   FormsClient,
@@ -119,6 +126,7 @@ export type {
   FormSubmitResult,
   PublicForm,
   PublicFormBotCheck,
+  PublicFormConsent,
   PublicFormField,
 } from "./forms.ts";
 export {

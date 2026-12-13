@@ -380,6 +380,21 @@ export function Enquiry({ form, country }: { form: PublicForm | null; country: s
 
 A submit is never retried, and only one runs at a time.
 
+### Consent blocks (Forms B1)
+
+A form can ask for consents from the workspace's consent library (cms-backend#337, `docs/forms-api.md` §2.1). Each one arrives in `form.fields` as `type: "consent"` with `consent: { key, version, wording, required, allowPreTicked }`. `zf.consents` lists them (`consentBlocksOf(form)` on the server).
+
+- **Draw** `consent.wording` **exactly**, as plain text with its line breaks, beside a tick box named by the block's `fieldKey`. Draw the box unticked; tick it in advance only if `consent.allowPreTicked` is true, and then pass its field key in `consentsShownTicked`.
+- **Send:** `zf.submit(answers)` takes each Consent block's tick (`true`, `"on"`, `"yes"`, `"true"` or `"1"`) out of `answers` and sends it in the body's `consents` as `{ key, accepted, presentedTicked, wordingVersion }`. `presentedTicked` is true only when you said you drew it ticked AND the item allows it. The wording is never sent: the CMS records the version's own words.
+- **Refusals:** a required consent not ticked, or a box shown ticked that the item does not allow, is a 400 (`refused`). If the wording changed after the page read the form, the submit is refused 409 and the result is `consent-changed` ("This form was just updated. Please reload the page and try again."); read the form again.
+- **Server-side submits:** `forms.submit(slug, { data, consents: consentAnswersOf(form, ticks) })`.
+- **Older sites** that don't draw Consent blocks keep working on every form without one. A form whose Consent block is required can't be sent by a site that doesn't draw it: it never showed the wording.
+- **Deploy order:** cms-backend#343 before a site sends `consents` (an older CMS refuses the unknown key).
+
+| `status` | What happened | `zf.error` |
+|---|---|---|
+| `consent-changed` | 409: a consent's wording changed since the page loaded | "This form was just updated. Please reload the page and try again." |
+
 ### Tracking fields
 
 Every submit sends what the kit knows of the attribution contract in `meta`, and leaves out what it does not know (the server shows it as "Not recorded"; nothing is guessed):

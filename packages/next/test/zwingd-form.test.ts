@@ -77,12 +77,12 @@ function stubTurnstile() {
   return { rendered, resets, removed, solve, fire };
 }
 
-async function mount(cms: ReturnType<typeof fakeCms>, extra: { siteKey?: string; withCapture?: boolean; rememberFirstVisit?: boolean } = {}) {
+async function mount(cms: ReturnType<typeof fakeCms>, extra: { siteKey?: string; withCapture?: boolean; rememberFirstVisit?: boolean; withConsents?: boolean } = {}) {
   const React = await import("react");
   const { act } = React;
   const REACT_DOM_CLIENT = "react-dom/client";
   const { createRoot } = (await import(REACT_DOM_CLIENT)) as { createRoot(el: unknown): { render(n: unknown): void; unmount(): void } };
-  const { useZwingdForm, FormBotCheck, FormAttributionCapture } = await import("../src/zwingd-form.tsx");
+  const { useZwingdForm, FormBotCheck, FormAttributionCapture, FormConsent } = await import("../src/zwingd-form.tsx");
   const handle: { current: ReturnType<typeof useZwingdForm> | null } = { current: null };
   function Probe() {
     const zf = useZwingdForm({ slug: "enquiry", apiUrl: CMS, realm: "acme", fetch: cms.fetch, ...(extra.siteKey ? { siteKey: extra.siteKey } : {}) });
@@ -92,7 +92,8 @@ async function mount(cms: ReturnType<typeof fakeCms>, extra: { siteKey?: string;
       null,
       React.createElement(FormBotCheck, { form: zf, className: "bot" }),
       zf.error ? React.createElement("p", { role: "alert" }, zf.error) : null,
-      extra.withCapture ? React.createElement(FormAttributionCapture, extra.rememberFirstVisit === undefined ? {} : { rememberFirstVisit: extra.rememberFirstVisit }) : null
+      extra.withCapture ? React.createElement(FormAttributionCapture, extra.rememberFirstVisit === undefined ? {} : { rememberFirstVisit: extra.rememberFirstVisit }) : null,
+      ...(extra.withConsents ? zf.consents.map((block) => React.createElement(FormConsent, { key: block.fieldKey, form: zf, block })) : [])
     );
   }
   const container = window.document.createElement("div");
@@ -325,5 +326,116 @@ test("after a failed submit the form is not busy: submitting is false and the me
   assert.equal(handle.current!.submitting, false);
   assert.deepEqual(handle.current!.result, { status: "unavailable" });
   assert.equal(container.querySelector('[role="alert"]')!.textContent, "We couldn't send the form. Please try again.");
+  await unmount();
+});
+
+// Forms B1 (cms-backend#337): Consent blocks.
+const CONSENT_FORM = {
+  ...FORM,
+  fields: [
+    { key: "email", label: "Email", type: "email" },
+    {
+      key: "newsBox",
+      label: "Course news",
+      type: "consent",
+      consentKey: "news",
+      consentVersion: 2,
+      required: true,
+      consent: { key: "news", version: 2, wording: "I agree to receive course news.", required: true, allowPreTicked: false },
+    },
+  ],
+};
+
+test("a Consent block: the hook lists it, takes the tick out of data and sends it in consents with the version drawn", async () => {
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [OK, OK, OK]);
+  const { act, handle, unmount } = await mount(cms);
+  assert.deepEqual(handle.current!.consents, [{ fieldKey: "newsBox", consent: CONSENT_FORM.fields[1]!.consent }]);
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: "on" }, { consentsDrawn: ["newsBox"] });
+  });
+  const body = cms.submits()[0]!.body!;
+  assert.deepEqual(body.data, { email: "a@example.org" });
+  assert.deepEqual(body.consents, [{ key: "news", accepted: true, presentedTicked: false, wordingVersion: 2 }]);
+  assert.ok(!JSON.stringify(body).includes("course news"), "the wording is never sent");
+
+  // A box the page drew ticked on an item that doesn't allow it: the kit says so as it was (the CMS then refuses it).
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: true }, { consentsShownTicked: ["newsBox"], consentsDrawn: ["newsBox"] });
+  });
+  assert.equal((cms.submits()[1]!.body!.consents as { presentedTicked: boolean }[])[0]!.presentedTicked, true);
+
+  // A tick held under the item key works the same, and that key leaves data too.
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", news: "yes" }, { consentsDrawn: ["newsBox"] });
+  });
+  assert.deepEqual(cms.submits()[2]!.body!.data, { email: "a@example.org" });
+  assert.equal((cms.submits()[2]!.body!.consents as { accepted: boolean }[])[0]!.accepted, true);
+  await unmount();
+});
+
+test("a Consent block the page did NOT draw is never answered: no consents sent, and its tick still leaves data (PRD 2 principle 7)", async () => {
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [OK]);
+  const { act, handle, unmount } = await mount(cms);
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: "on" });
+  });
+  const body = cms.submits()[0]!.body!;
+  assert.equal("consents" in body, false);
+  assert.deepEqual(body.data, { email: "a@example.org" });
+  await unmount();
+});
+
+test("<FormConsent> draws the wording exactly beside an unticked box and marks its block drawn, so its answer is sent", async () => {
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [OK]);
+  const { act, container, handle, unmount } = await mount(cms, { withConsents: true });
+  const box = container.querySelector('input[type="checkbox"][name="newsBox"]') as unknown as { checked: boolean };
+  assert.equal(box.checked, false);
+  assert.equal(container.querySelector("[data-zwingd-consent=news]")!.textContent, "I agree to receive course news.");
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: "on" });
+  });
+  assert.deepEqual(cms.submits()[0]!.body!.consents, [{ key: "news", accepted: true, presentedTicked: false, wordingVersion: 2 }]);
+  await unmount();
+});
+
+test("a form without a Consent block sends no consents key (today's body)", async () => {
+  const cms = fakeCms({ status: 200, body: FORM }, [OK]);
+  const { act, handle, unmount } = await mount(cms);
+  assert.deepEqual(handle.current!.consents, []);
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org" });
+  });
+  assert.equal("consents" in cms.submits()[0]!.body!, false);
+  await unmount();
+});
+
+test("a 409 (the consent wording changed) reads the form again, so the new wording is drawn and named on the next submit", async () => {
+  const changed = { ...CONSENT_FORM, fields: [CONSENT_FORM.fields[0], { ...CONSENT_FORM.fields[1], consent: { ...CONSENT_FORM.fields[1]!.consent, version: 3, wording: "I agree to receive course news and offers." } }] };
+  const cms = fakeCms([{ status: 200, body: CONSENT_FORM }, { status: 200, body: changed }], [{ status: 409, body: { error: { message: "changed" } } }, OK]);
+  const { act, container, handle, unmount } = await mount(cms, { withConsents: true });
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: "on" });
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  });
+  assert.equal(cms.reads().length, 2);
+  assert.equal(container.querySelector("[data-zwingd-consent=news]")!.textContent, "I agree to receive course news and offers.");
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", newsBox: "on" });
+  });
+  assert.equal((cms.submits()[1]!.body!.consents as { wordingVersion: number }[])[0]!.wordingVersion, 3);
+  await unmount();
+});
+
+test("a 409 (the consent wording changed) says to reload", async () => {
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [{ status: 409, body: { error: { message: "changed" } } }]);
+  const { act, container, handle, unmount } = await mount(cms);
+  let result: unknown;
+  await act(async () => {
+    result = await handle.current!.submit({ email: "a@example.org", newsBox: "on" }, { consentsDrawn: ["newsBox"] });
+  });
+  assert.deepEqual(result, { status: "consent-changed" });
+  assert.equal(container.querySelector("[role=alert]")?.textContent, "This form was just updated. Please reload the page and try again.");
   await unmount();
 });

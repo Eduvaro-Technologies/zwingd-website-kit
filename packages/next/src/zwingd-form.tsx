@@ -21,11 +21,26 @@
  * reset after every submit that sent one, and after a bot-check refusal.
  * Without `botCheck` on the form, no widget is drawn and no header is sent,
  * which is exactly today's request.
+ *
+ * Consent blocks (Forms epic B1, cms-backend#337): `zf.consents` lists the
+ * form's Consent blocks. Draw each `consent.wording` exactly (plain text, line
+ * breaks kept) beside a tick box named by its `fieldKey`, unticked unless
+ * `consent.allowPreTicked` and you choose to tick it. On submit the hook takes
+ * each block's tick out of `data` (true, "on", "yes"...) and sends it in
+ * `consents` with the wording version drawn, for the blocks the page DREW only:
+ * `<FormConsent form={zf} block={b} />` marks its block drawn, and hand-written
+ * markup passes `extras.consentsDrawn` (field keys). A block not drawn is never
+ * answered (a record must never say a person saw words they were not shown).
+ * Pass `extras.consentsShownTicked` (field keys) for the boxes you drew already
+ * ticked. A form without Consent blocks sends exactly today's body.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 
 import {
   captureFormAttribution,
+  consentBlocksOf,
+  formSubmissionOf,
+  type FormConsentBlock,
   createFormsClient,
   formAttributionCookies,
   formAttributionMeta,
@@ -82,6 +97,19 @@ export interface UseZwingdFormOptions {
   fetch?: typeof fetch;
 }
 
+/** What a submit may add besides the answers. */
+export interface FormSubmitExtras {
+  website?: string;
+  sessionId?: string;
+  /** Forms B1: the Consent blocks (field keys) the page drew already ticked. Default none. */
+  consentsShownTicked?: Iterable<string>;
+  /**
+   * Forms B1: the Consent blocks (field keys) your own markup drew. Blocks drawn
+   * with `<FormConsent>` count by themselves. A block in neither is not answered.
+   */
+  consentsDrawn?: Iterable<string>;
+}
+
 export interface ZwingdForm {
   /** The form read: `loading` until the browser's read answers (or `ok` at once with `form`). */
   read: "loading" | "ok" | "not-found" | "unavailable";
@@ -97,8 +125,12 @@ export interface ZwingdForm {
    * error): the submit then goes without a token and the workspace decides.
    */
   awaitingBotCheck: boolean;
+  /** Forms B1: the form's Consent blocks, in form order ([] when it has none). */
+  consents: FormConsentBlock[];
+  /** Forms B1: `<FormConsent>` marks its block drawn (true) while it is on screen, and not drawn (false) when it leaves. */
+  markConsentDrawn(fieldKey: string, drawn: boolean): void;
   /** Submit the answers. One at a time; never retried. */
-  submit(data: Record<string, unknown>, extras?: { website?: string; sessionId?: string }): Promise<FormSubmitResult>;
+  submit(data: Record<string, unknown>, extras?: FormSubmitExtras): Promise<FormSubmitResult>;
   /** The widget's binding for `<FormBotCheck form={zf} />`; null when the form asks for none. */
   botCheck: FormBotCheckBinding | null;
 }
@@ -138,6 +170,8 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   const token = useRef<string | null>(null);
   const widget = useRef<FormBotCheckWidget | null>(null);
   const inFlight = useRef<Promise<FormSubmitResult> | null>(null);
+  // Forms B1: the Consent blocks (field keys) `<FormConsent>` has on screen.
+  const drawnConsents = useRef<Set<string>>(new Set());
   const latest = useRef(options);
   latest.current = options;
 
@@ -184,7 +218,7 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   }, []);
 
   const submit = useCallback(
-    (data: Record<string, unknown>, extras: { website?: string; sessionId?: string } = {}): Promise<FormSubmitResult> => {
+    (data: Record<string, unknown>, extras: FormSubmitExtras = {}): Promise<FormSubmitResult> => {
       if (inFlight.current) return inFlight.current;
       const run = (async (): Promise<FormSubmitResult> => {
         setSubmitting(true);
@@ -200,7 +234,18 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
           // A kit-rendered form is on one of the workspace's own pages: it claims
           // WEBSITE_PAGE. cms reads `meta.channel` as it reads the header, and
           // keeps it as a known key (never counted as dropped).
-          answer = await client.submit(slug, { data, meta: { ...meta, channel: WEBSITE_PAGE_CLAIM }, botToken: sent, ...extras });
+          // Forms B1: each Consent block's tick leaves `data` (the CMS refuses it there) and goes in `consents`.
+          const { consentsShownTicked, consentsDrawn, ...rest } = extras;
+          // Only the blocks the page drew are answered; every block's tick leaves `data` (formSubmissionOf).
+          const drawn = new Set([...drawnConsents.current, ...(consentsDrawn ?? [])]);
+          const { data: answers, consents } = formSubmissionOf(formRef.current, data, { drawn, shownTicked: consentsShownTicked ?? [] });
+          answer = await client.submit(slug, {
+            data: answers,
+            meta: { ...meta, channel: WEBSITE_PAGE_CLAIM },
+            botToken: sent,
+            ...rest,
+            ...(consents.length ? { consents } : {}),
+          });
         } catch {
           // The client answers every failure as a result; this is a last guard so
           // the button never stays busy.
@@ -214,6 +259,9 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
             widget.current?.reset();
           }
           if (answer.status === "bot-check-failed" && !formRef.current?.botCheck) setReread((n) => n + 1);
+          // A consent's wording changed after the page read the form (409): read it again, so the new words are drawn
+          // and the next submit names their version (a cached `form` passed in is replaced too).
+          if (answer.status === "consent-changed") setReread((n) => n + 1);
           setResult(answer);
           setSubmitting(false);
           inFlight.current = null;
@@ -226,11 +274,45 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
     [client, slug]
   );
 
+  // `formRef` (above) also gives the submit the form's Consent blocks.
+  const consents = useMemo(() => consentBlocksOf(form), [form]);
   const check = form?.botCheck ?? null;
   const botCheck = useMemo<FormBotCheckBinding | null>(() => (check ? { check, onToken, onFailed, widget } : null), [check, onToken, onFailed]);
   const error = result ? formSubmitMessage(result, options.copy) : null;
 
-  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken && !botFailed, submit, botCheck };
+  const markConsentDrawn = useCallback((fieldKey: string, drawn: boolean) => {
+    if (drawn) drawnConsents.current.add(fieldKey);
+    else drawnConsents.current.delete(fieldKey);
+  }, []);
+
+  return { read, form, submitting, result, error, awaitingBotCheck: check !== null && !hasToken && !botFailed, submit, botCheck, consents, markConsentDrawn };
+}
+
+export interface FormConsentProps {
+  /** The hook's answer (`useZwingdForm`): the box marks its block drawn there. */
+  form: Pick<ZwingdForm, "markConsentDrawn">;
+  /** One of `zf.consents`. */
+  block: FormConsentBlock;
+  className?: string;
+}
+
+/**
+ * Forms B1: draws one Consent block as the CMS asks: an unticked box named by the
+ * block's field key, and the library wording exactly (plain text, line breaks
+ * kept). While it is on screen the block counts as drawn, so its answer is sent.
+ */
+export function FormConsent({ form, block, className }: FormConsentProps) {
+  const { markConsentDrawn } = form;
+  useEffect(() => {
+    markConsentDrawn(block.fieldKey, true);
+    return () => markConsentDrawn(block.fieldKey, false);
+  }, [markConsentDrawn, block.fieldKey]);
+  return (
+    <label className={className} data-zwingd-consent={block.consent.key}>
+      <input type="checkbox" name={block.fieldKey} value="on" required={block.consent.required} />
+      <span style={{ whiteSpace: "pre-line" }}>{block.consent.wording}</span>
+    </label>
+  );
 }
 
 let turnstileLoading: Promise<TurnstileApi | null> | null = null;

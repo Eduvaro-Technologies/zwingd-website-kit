@@ -93,3 +93,54 @@ export { APP_CONTINUE_PATH, CODE_CALL_TIMEOUT_MS, CODE_REASONS } from "./api-cli
 export type { AcceptedDocument, CodeReason, ContinueAs } from "./api-client.ts";
 export { readCheckoutOrder, storeCheckoutOrder } from "./browser.ts";
 export type { StoredCheckout, StoredVerifiedCheckout } from "./browser.ts";
+// Forms API (cms-backend Forms, attribution contract v1; Forms epic R7, #23).
+export {
+  BOT_CHECK_FAILED,
+  BOT_CHECK_UNAVAILABLE,
+  botTokenOf,
+  createFormsClient,
+  FORM_BOT_TOKEN_HEADER,
+  FORM_CHANNEL_HEADER,
+  FORM_CHANNELS,
+  FORM_COPY,
+  FORM_READ_TIMEOUT_MS,
+  FORM_SITE_KEY_HEADER,
+  FORM_SUBMIT_TIMEOUT_MS,
+  FORMS_PATH,
+  formSubmitMessage,
+} from "./forms.ts";
+export type {
+  FormChannelClaim,
+  FormCopy,
+  FormRead,
+  FormsClient,
+  FormsClientOptions,
+  FormSubmission,
+  FormSubmitResult,
+  PublicForm,
+  PublicFormBotCheck,
+  PublicFormField,
+} from "./forms.ts";
+export {
+  captureFormAttribution,
+  FORM_CAMPAIGN_TAGS,
+  FORM_CLICK_IDS,
+  FORM_COOKIE_VALUE_MAX,
+  FORM_FIRST_TOUCH_COOKIE,
+  FORM_FIRST_TOUCH_MAX_AGE_S,
+  FORM_FIRST_TOUCH_TAGS,
+  FORM_VISIT_COOKIE,
+  formAttributionCookies,
+  formAttributionMeta,
+  pageAddress,
+} from "./form-attribution.ts";
+export type {
+  CaptureFormAttributionOptions,
+  CookieJar,
+  FormAttributionInput,
+  FormAttributionMeta,
+  FormCampaignTag,
+  FormClickId,
+  FormFirstTouchTag,
+  FormPlace,
+} from "./form-attribution.ts";

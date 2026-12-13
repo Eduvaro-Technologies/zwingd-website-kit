@@ -8,11 +8,15 @@
  *   const account = await accountUrl(kit);        // where "Go to my account" opens
  *   const next = await getCheckoutContinue(kit, { orderId });  // v0.2.0 thank-you button for this order, or null
  *   const seat = await getMemberEvent(events, slug);   // the member's own seat and form
+ *   const ctx = await formSubmitContext({ place });     // a Server Action's form submit: meta + the visitor's UA/IP
  */
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 
+import { formAttributionMeta } from "@zwingd-ce/website-kit";
 import type {
   CheckoutContinue,
+  FormAttributionMeta,
+  FormPlace,
   MemberCheck,
   MemberCheckout,
   MemberContact,
@@ -138,4 +142,34 @@ export async function accountUrl(kit: WebsiteKit): Promise<string> {
  */
 export async function getCheckoutContinue(kit: WebsiteKit, input: { orderId: string }): Promise<CheckoutContinue | null> {
   return kit.checkoutContinueFor(await cookieMap(), input);
+}
+
+/** What a Server Action forwards with a Forms API submit (spread it into `forms.submit(slug, { data, ...ctx })`). */
+export interface FormSubmitContext {
+  /** The tracking fields (`formAttributionMeta`): the page's tags, the visit and first-visit cookies, the place. */
+  meta: FormAttributionMeta;
+  /** The VISITOR's user agent and forwarded-for, so the submission's device is theirs, not the server's. */
+  userAgent: string | null;
+  forwardedFor: string | null;
+}
+
+/**
+ * Forms API (Forms epic R7): a Server Action's or route handler's submit
+ * context, read from the incoming request. The page is the request's
+ * `referer` (the page that posted) unless `pageUrl` is given; the attribution
+ * cookies are the ones `<FormAttributionCapture />` keeps. The place is only
+ * what the site passes (e.g. its edge's geo headers): never guessed.
+ *
+ * A server-side submit has no browser Origin: configure the client's
+ * `siteKey` so its origin site is recorded, and pass the page's widget token
+ * as `botToken` (Turnstile posts it in the form as `cf-turnstile-response`).
+ */
+export async function formSubmitContext(options: { place?: FormPlace | null; pageUrl?: string | null } = {}): Promise<FormSubmitContext> {
+  const incoming = await headers();
+  const meta = formAttributionMeta({
+    cookies: await cookieMap(),
+    pageUrl: options.pageUrl ?? incoming.get("referer"),
+    place: options.place ?? null,
+  });
+  return { meta, userAgent: incoming.get("user-agent"), forwardedFor: incoming.get("x-forwarded-for") };
 }

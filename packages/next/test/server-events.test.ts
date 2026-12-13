@@ -10,6 +10,8 @@ const TOKEN = "e".repeat(64);
 mock.module("next/headers", {
   namedExports: {
     cookies: async () => ({ getAll: () => [{ name: "__Host-zw_session", value: TOKEN }, { name: "other", value: "x" }] }),
+    // server.ts also imports `headers` (formSubmitContext, Forms epic R7); unused here.
+    headers: async () => ({ get: () => null }),
   },
 });
 

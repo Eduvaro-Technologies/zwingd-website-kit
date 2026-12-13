@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Forms API: the bot token and every tracking field (Forms epic R7, zwingd-website-kit#23; part of cms-backend#334). Additive: a site that uses none of it is unchanged. Not released yet: the `v*` tag needs the operator's go.
+
+- `createFormsClient({ apiUrl, realm, siteKey?, channel? })` (core): `getForm(slug)` and `submit(slug, submission)` on the public Forms API, with the `realm` header. `x-bot-token` is sent only when there is a token, `x-form-site-key` only when `siteKey` is set, `x-form-channel` only when `channel` is set. The form read carries `botCheck` (cms-backend#336) when the workspace's bot protection is on. Results: `ok`, `bot-check-failed` (`BOT_CHECK_FAILED`), `bot-check-unavailable` (`BOT_CHECK_UNAVAILABLE`), `refused`, `not-found`, `rate-limited`, `unavailable`. Never retried. `formSubmitMessage` / `FORM_COPY` give the visitor's sentence.
+- Attribution contract v1 (cms-backend#339): `formAttributionMeta` sends the page fields (no query), this visit's and the first visit's campaign tags, `first_seen_at`, all seven click ids, and the place only as the site or the browser knows it. `captureFormAttribution` keeps the first visit (written once, never overwritten, 90 days) and this visit (a session cookie) in first-party cookies, with no personal data.
+- Next: `useZwingdForm` (claims `WEBSITE_PAGE` in `meta.channel`, never a header; resets the widget after each token), `<FormBotCheck form={zf} />` (Turnstile, from the read's own site key and action), `<FormAttributionCapture />`, and `formSubmitContext()` for Server Actions (`@zwingd-ce/website-kit-next/server`).
+- Deploy order: without `siteKey`, a browser submit adds no new header (the channel is in `meta`; `x-bot-token` only once cms answers `botCheck`, i.e. after cms-backend#342), so it is safe in any order. A browser `siteKey` (`x-form-site-key`) needs cms-backend#340's CORS first; so does the core client's `channel` header from a browser. The consent block (cms-backend#337) comes in Phase 2.
+
 ## 0.2.2
 
 Member events on top of 0.2.1 (was the unreleased 0.1.4). Not released yet: the `v*` tag needs the operator's go.

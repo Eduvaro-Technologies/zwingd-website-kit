@@ -380,6 +380,21 @@ export function Enquiry({ form, country }: { form: PublicForm | null; country: s
 
 A submit is never retried, and only one runs at a time.
 
+### Consent blocks (Forms B1)
+
+A form can ask for consents from the workspace's consent library (cms-backend#337, `docs/forms-api.md` §2.1). Each one arrives in `form.fields` as `type: "consent"` with `consent: { key, version, wording, required, allowPreTicked }`. `zf.consents` lists them (`consentBlocksOf(form)` on the server).
+
+- **Draw** each block with `<FormConsent form={zf} block={b} />` (`zf.consents.map(...)`): an unticked box named by the block's `fieldKey` and `consent.wording` **exactly**, as plain text with its line breaks. If you draw it with your own markup instead, draw the same, and pass the field keys you drew in `consentsDrawn`. Tick it in advance only if `consent.allowPreTicked` is true, and then pass its field key in `consentsShownTicked`.
+- **Only what you drew is recorded.** `zf.submit(answers)` answers a Consent block only when `<FormConsent>` drew it or its field key is in `consentsDrawn`. A block you did not draw is never sent: the CMS would otherwise record that the visitor saw words they were not shown. Each answer goes in the body's `consents` as `{ key, accepted, presentedTicked, wordingVersion }`, and every block's tick (`true`, `"on"`, `"yes"`, `"true"` or `"1"`) is taken out of `answers`. `presentedTicked` is exactly what you said you drew (`consentsShownTicked`); the CMS refuses a box shown ticked that the item does not allow, so never draw one ticked unless `consent.allowPreTicked` is true.
+- **Refusals:** a required consent not ticked, or a box shown ticked that the item does not allow, is a 400 (`refused`). If the wording changed after the page read the form, the submit is refused 409 and the result is `consent-changed` ("This form was just updated. Please reload the page and try again."); read the form again.
+- **Server-side submits:** `const { data, consents } = formSubmissionOf(form, Object.fromEntries(formData), { drawn: fieldKeysYouDrew })`, then `forms.submit(slug, { data, consents })`. `formSubmissionOf` takes the consent ticks out of `data` (the CMS refuses them there; `forms.submit` also drops a `data` key named by an answer in `consents`).
+- **Older sites** that don't draw Consent blocks keep working on every form without one. A form whose Consent block is required can't be sent by a site that doesn't draw it: it never showed the wording.
+- **Deploy order:** cms-backend#343 before a site sends `consents` (an older CMS refuses the unknown key).
+
+| `status` | What happened | `zf.error` |
+|---|---|---|
+| `consent-changed` | 409: a consent's wording changed since the page loaded. `useZwingdForm` reads the form again, so the new wording is drawn | "This form was just updated. Please reload the page and try again." |
+
 ### Tracking fields
 
 Every submit sends what the kit knows of the attribution contract in `meta`, and leaves out what it does not know (the server shows it as "Not recorded"; nothing is guessed):

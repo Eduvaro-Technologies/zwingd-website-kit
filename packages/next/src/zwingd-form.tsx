@@ -228,7 +228,9 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
           const { consentsShownTicked, ...rest } = extras;
           const blocks = consentBlocksOf(formRef.current);
           const consents = consentAnswersOf(formRef.current, data, consentsShownTicked ?? []);
-          const answers = blocks.length ? Object.fromEntries(Object.entries(data).filter(([k]) => !blocks.some((b) => b.fieldKey === k))) : data;
+          // A tick held under the block's field key or its item key (consentAnswersOf reads both) leaves `data`.
+          const consentKeys = new Set(blocks.flatMap((b) => [b.fieldKey, b.consent.key]));
+          const answers = blocks.length ? Object.fromEntries(Object.entries(data).filter(([k]) => !consentKeys.has(k))) : data;
           answer = await client.submit(slug, {
             data: answers,
             meta: { ...meta, channel: WEBSITE_PAGE_CLAIM },

@@ -346,7 +346,7 @@ const CONSENT_FORM = {
 };
 
 test("a Consent block: the hook lists it, takes the tick out of data and sends it in consents with the version drawn", async () => {
-  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [OK, OK]);
+  const cms = fakeCms({ status: 200, body: CONSENT_FORM }, [OK, OK, OK]);
   const { act, handle, unmount } = await mount(cms);
   assert.deepEqual(handle.current!.consents, [{ fieldKey: "newsBox", consent: CONSENT_FORM.fields[1]!.consent }]);
   await act(async () => {
@@ -362,6 +362,13 @@ test("a Consent block: the hook lists it, takes the tick out of data and sends i
     await handle.current!.submit({ email: "a@example.org", newsBox: true }, { consentsShownTicked: ["newsBox"] });
   });
   assert.equal((cms.submits()[1]!.body!.consents as { presentedTicked: boolean }[])[0]!.presentedTicked, false);
+
+  // A tick held under the item key works the same, and that key leaves data too.
+  await act(async () => {
+    await handle.current!.submit({ email: "a@example.org", news: "yes" });
+  });
+  assert.deepEqual(cms.submits()[2]!.body!.data, { email: "a@example.org" });
+  assert.equal((cms.submits()[2]!.body!.consents as { accepted: boolean }[])[0]!.accepted, true);
   await unmount();
 });
 

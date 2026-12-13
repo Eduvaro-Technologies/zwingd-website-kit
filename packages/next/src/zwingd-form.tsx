@@ -160,8 +160,6 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
   const token = useRef<string | null>(null);
   const widget = useRef<FormBotCheckWidget | null>(null);
   const inFlight = useRef<Promise<FormSubmitResult> | null>(null);
-  // The form the submit reads its Consent blocks from (the latest read).
-  const formRef = useRef<PublicForm | null>(options.form ?? null);
   const latest = useRef(options);
   latest.current = options;
 
@@ -263,7 +261,7 @@ export function useZwingdForm(options: UseZwingdFormOptions): ZwingdForm {
     [client, slug]
   );
 
-  formRef.current = form;
+  // `formRef` (above) also gives the submit the form's Consent blocks.
   const consents = useMemo(() => consentBlocksOf(form), [form]);
   const check = form?.botCheck ?? null;
   const botCheck = useMemo<FormBotCheckBinding | null>(() => (check ? { check, onToken, onFailed, widget } : null), [check, onToken, onFailed]);
